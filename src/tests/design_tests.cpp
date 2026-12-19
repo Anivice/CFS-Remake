@@ -265,4 +265,63 @@ CFS_TEST(space_report_separates_allocatable_free_and_reclaimable_blocks)
     CFS_CHECK_EQ(fs.do_fstat().f_bfree, reclaimed.free_blocks);
 }
 
+CFS_TEST(snapshot_pressure_reuses_space_and_preserves_both_generations)
+{
+    for (const uint64_t block_size : {512, 4096}) {
+        test::TempVolume disk(2048 * block_size, block_size, "pressure", 160);
+        FileSystem fs(std::make_unique<MemoryVolume>(read_image(disk.path())));
+        CFS_CHECK_EQ(fs.do_create("/hot", 0644), 0);
+        CFS_CHECK_EQ(fs.do_write("/hot", "first", 5, 0), 5);
+        CFS_CHECK_EQ(fs.do_snapshot("a"), 0);
+        CFS_CHECK_EQ(fs.do_write("/hot", "other", 5, 0), 5);
+        CFS_CHECK_EQ(fs.do_snapshot("b"), 0);
+
+        auto free = fs.do_fstat().f_bfree;
+        unsigned passes = 0;
+        std::string payload(12 * block_size, 'x');
+        for (int i = 0; i < 150; ++i) {
+            payload.front() = static_cast<char>(i);
+            CFS_CHECK_EQ(fs.do_write("/hot", payload.data(), payload.size(), 0), static_cast<int>(payload.size()));
+            const auto now = fs.do_fstat().f_bfree;
+            if (now > free) {
+                ++passes;
+                CFS_CHECK_EQ(read_file(fs, "/a/hot"), std::string("first"));
+                CFS_CHECK_EQ(read_file(fs, "/b/hot"), std::string("other"));
+                CFS_CHECK(read_file(fs, "/hot") == payload);
+            }
+            free = now;
+        }
+        CFS_CHECK(passes >= 2);
+        CFS_CHECK_EQ(fs.do_rollback("a"), 0);
+        CFS_CHECK_EQ(fs.do_flush(), 0);
+        CFS_CHECK_EQ(read_file(fs, "/hot"), std::string("first"));
+        CFS_CHECK_EQ(read_file(fs, "/b/hot"), std::string("other"));
+        CFS_CHECK(SnapshotMaintenance(fs).check().ok());
+    }
+}
+
+CFS_TEST(snapshot_capacity_rejection_preserves_prior_generation)
+{
+    test::TempVolume disk(1024 * 1024, 512, "capacity", 102);
+    {
+        FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+        CFS_CHECK_EQ(fs.do_create("/hot", 0644), 0);
+        CFS_CHECK_EQ(fs.do_write("/hot", "first", 5, 0), 5);
+        CFS_CHECK_EQ(fs.do_snapshot("a"), 0);
+        CFS_CHECK_EQ(fs.do_write("/hot", "other", 5, 0), 5);
+        const auto before = fs.space_info();
+        CFS_CHECK_EQ(fs.do_snapshot("b"), -ENOSPC);
+        CFS_CHECK_EQ(fs.space_info().free_blocks, before.free_blocks);
+        CFS_CHECK_EQ(read_file(fs, "/hot"), std::string("other"));
+        CFS_CHECK_EQ(fs.do_write("/hot", "later", 5, 0), 5);
+    }
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/b", &metadata), -ENOENT);
+    CFS_CHECK_EQ(read_file(fs, "/a/hot"), std::string("first"));
+    CFS_CHECK_EQ(read_file(fs, "/hot"), std::string("later"));
+    CFS_CHECK_EQ(fs.do_flush(), 0);
+    CFS_CHECK(SnapshotMaintenance(fs).check().ok());
+}
+
 CFS_TEST_MAIN()

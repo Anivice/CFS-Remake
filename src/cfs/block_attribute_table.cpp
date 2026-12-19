@@ -107,21 +107,27 @@ cfs::BlockAttributeTable::LockedEntry::LockedEntry(
     parent_(parent), index_(index)
 {
     parent->location_lock_.lock(index);
-    const auto offset = index * sizeof(BlockAttribute);
-    const auto in_page_offset = offset % parent->parent_fs_governor_->static_info_.block_size;
-    page_ = offset / parent->parent_fs_governor_->static_info_.block_size
-        + parent->parent_fs_governor_->static_info_.data_block_attribute_table_start;
-    cfs_assert_simple(parent->parent_fs_governor_->static_info_.data_block_attribute_table_start <= page_
-        && page_ < parent->parent_fs_governor_->static_info_.data_block_attribute_table_end);
-    const uint64_t attribute_page = page_
-        - parent->parent_fs_governor_->static_info_.data_block_attribute_table_start;
-    parent->verify_attribute_page(attribute_page);
-    // The caller edits through this pointer. Capture the page before exposing
-    // it so a failed filesystem operation can restore its metadata too.
-    parent->parent_fs_governor_->prepare_block_mutation(page_);
-    data_ = reinterpret_cast<BlockAttribute *>(
-        parent->parent_fs_governor_->block_address(page_) + in_page_offset);
-    before_ = *data_;
+    try {
+        const auto offset = index * sizeof(BlockAttribute);
+        const auto in_page_offset = offset % parent->parent_fs_governor_->static_info_.block_size;
+        page_ = offset / parent->parent_fs_governor_->static_info_.block_size
+            + parent->parent_fs_governor_->static_info_.data_block_attribute_table_start;
+        cfs_assert_simple(parent->parent_fs_governor_->static_info_.data_block_attribute_table_start <= page_
+            && page_ < parent->parent_fs_governor_->static_info_.data_block_attribute_table_end);
+        const uint64_t attribute_page = page_
+            - parent->parent_fs_governor_->static_info_.data_block_attribute_table_start;
+        parent->verify_attribute_page(attribute_page);
+        // The caller edits through this pointer. Capture the page before exposing
+        // it so a failed filesystem operation can restore its metadata too.
+        parent->parent_fs_governor_->prepare_block_mutation(page_);
+        data_ = reinterpret_cast<BlockAttribute *>(
+            parent->parent_fs_governor_->block_address(page_) + in_page_offset);
+        before_ = *data_;
+    } catch (...) {
+        // A failed constructor never runs ~LockedEntry().
+        parent->location_lock_.unlock(index);
+        throw;
+    }
 }
 
 cfs::BlockAttributeTable::LockedEntry::~LockedEntry()

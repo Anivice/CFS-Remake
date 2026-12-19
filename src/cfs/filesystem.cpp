@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <ranges>
 #include <vector>
 #include <fcntl.h>
@@ -112,6 +113,8 @@ namespace cfs
 
 #define GENERAL_TRY() try {
 #define GENERAL_CATCH(XX)                       \
+    } catch (const std::invalid_argument &) {   \
+        return -EINVAL;                         \
     } catch (no_such_file_or_directory &) {     \
         return -ENOENT;                         \
     } catch (no_more_free_spaces &) {           \
@@ -719,8 +722,8 @@ namespace cfs
             auto target_vpath = path::split(new_path);
 
             if (target_vpath.empty() || source_vpath.empty()) return -EINVAL;
-            if (source_vpath == target_vpath) return 0;
             if (flags != 0 && flags != 1) return -EINVAL;
+            const bool same_path = source_vpath == target_vpath;
             const bool into_descendant = std::ranges::starts_with(target_vpath, source_vpath);
 
             const auto source = source_vpath.back();
@@ -740,6 +743,7 @@ namespace cfs
                 const auto it = entries.find(source);
                 if (it == entries.end()) return -ENOENT;
                 if (is_snapshot_root(it->second)) return -EROFS;
+                if (same_path) return flags == 0 ? -EEXIST : 0;
                 source_is_dir = S_ISDIR(make_child_inode<Inode>(it->second, &source_parent_inode).get_stat().st_mode);
                 if (into_descendant) return source_is_dir ? -EINVAL : -ENOTDIR;
             }

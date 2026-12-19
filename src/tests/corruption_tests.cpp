@@ -234,4 +234,19 @@ CFS_TEST(silent_attribute_page_damage_including_snapshot_flag_is_detected)
     CFS_CHECK_EQ(reopened.do_getattr("/snap", &restored), 0);
 }
 
+CFS_TEST(attribute_verification_failure_releases_the_entry_lock)
+{
+    test::TempVolume disk(1024 * 1024);
+    test::VolumeStack stack(disk.path());
+    {
+        auto page = stack.volume.lock(stack.volume.static_info_.data_block_attribute_table_start);
+        page.mutable_data()[0] ^= 1;
+    }
+    // A failed LockedEntry constructor must not leave the same index locked.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        CFS_CHECK_THROWS(stack.attributes.get<BlockTypeField>(0), error::silent_block_corruption);
+    }
+    CFS_CHECK(stack.volume.is_corrupted());
+}
+
 CFS_TEST_MAIN()

@@ -110,53 +110,34 @@ namespace cfs
         EffectiveHeader result;
         if (!any) return result;
 
-        const JournalSuperblock * committed = nullptr;
-        const JournalSuperblock * clean = nullptr;
-        const JournalSuperblock * prepared = nullptr;
+        // At a single generation Prepared and Committed describe the same
+        // payload. Clean carries no payload and may coexist with either
+        // during interrupted cleanup, after home blocks are durable.
+        const JournalSuperblock * selected = nullptr;
         for (uint64_t slot = 0; slot < cfs_journal_header_blocks; ++slot) {
-            if (!valid[slot] || copies[slot].sequence != highest) continue;
-            if (copies[slot].state == JournalCommitted) committed = &copies[slot];
-            else if (copies[slot].state == JournalClean) clean = &copies[slot];
-            else if (copies[slot].state == JournalPrepared) prepared = &copies[slot];
+            const auto & copy = copies[slot];
+            if (!valid[slot] || copy.sequence != highest) continue;
+            if (selected != nullptr) {
+                if (selected->state == copy.state) {
+                    if (std::memcmp(selected, &copy, sizeof(copy)) != 0) {
+                        result.conflict = true;
+                        return result;
+                    }
+                    continue;
+                }
+                if (selected->state != JournalClean && copy.state != JournalClean
+                    && (selected->block_count != copy.block_count
+                        || selected->payload_bytes != copy.payload_bytes
+                        || selected->payload_checksum != copy.payload_checksum)) {
+                    result.conflict = true;
+                    return result;
+                }
+                // Priority is Committed, Clean, Prepared.
+                if (selected->state == JournalCommitted || copy.state == JournalPrepared) continue;
+            }
+            selected = &copy;
         }
-
-        if (committed != nullptr) {
-            result.header = *committed;
-            for (uint64_t slot = 0; slot < cfs_journal_header_blocks; ++slot) {
-                if (valid[slot] && copies[slot].sequence == highest
-                    && copies[slot].state == JournalCommitted
-                    && std::memcmp(&copies[slot], committed, sizeof(JournalSuperblock)) != 0) {
-                    result.conflict = true;
-                    return result;
-                }
-            }
-        } else if (clean != nullptr && prepared == nullptr) {
-            result.header = *clean;
-            for (uint64_t slot = 0; slot < cfs_journal_header_blocks; ++slot) {
-                if (valid[slot] && copies[slot].sequence == highest
-                    && copies[slot].state == JournalClean
-                    && std::memcmp(&copies[slot], clean, sizeof(JournalSuperblock)) != 0) {
-                    result.conflict = true;
-                    return result;
-                }
-            }
-        } else if (prepared != nullptr && clean == nullptr) {
-            result.header = *prepared;
-            for (uint64_t slot = 0; slot < cfs_journal_header_blocks; ++slot) {
-                if (valid[slot] && copies[slot].sequence == highest
-                    && copies[slot].state == JournalPrepared
-                    && std::memcmp(&copies[slot], prepared, sizeof(JournalSuperblock)) != 0) {
-                    result.conflict = true;
-                    return result;
-                }
-            }
-        } else {
-            // A same-generation Clean/Prepared pair is not a state any writer
-            // can publish. Never guess which side is authoritative.
-            result.conflict = true;
-            return result;
-        }
-
+        result.header = *selected;
         result.valid = true;
         result.normalized = valid[0] && valid[1]
             && copies[0].state == JournalClean && copies[1].state == JournalClean
@@ -185,8 +166,13 @@ namespace cfs
         // Writing Clean to one of two Committed copies is safe: equal sequence
         // with a Committed member still resolves to Committed (idempotent
         // replay). The old generation is never left as a plausible record.
-        write_header(volume, 0, clean);
-        write_header(volume, 1, clean);
+        // Repair a damaged peer first. A torn write must never destroy
+        // the only surviving marker before its replacement is durable.
+        JournalSuperblock second{};
+        std::memcpy(&second, volume.block_address(volume.static_info_.journal_start + 1), sizeof(second));
+        const uint64_t first_slot = journal_header_is_valid(second) ? 0 : 1;
+        write_header(volume, first_slot, clean);
+        write_header(volume, 1 - first_slot, clean);
     }
 
     Journal::Journal(Volume * parent_fs_governor)
@@ -207,7 +193,9 @@ namespace cfs
             // record before accepting new writes.
             write_clean_pair(*parent_, current.header.sequence);
         }
-        next_sequence_ = current.header.sequence + 1;
+        // Keep the exhaustion sentinel even when mounting a maximal sequence.
+        next_sequence_ = current.header.sequence == UINT64_MAX
+            ? UINT64_MAX : current.header.sequence + 1;
         parent_->journal_ = this;
     }
 
@@ -255,13 +243,13 @@ namespace cfs
             throw error::journal_corrupt_and_unable_to_recover("journal region is too small");
         }
         const EffectiveHeader current = inspect_headers(volume);
-        if (!current.valid) {
-            throw error::journal_corrupt_and_unable_to_recover(
-                "journal initialization is missing or both checksummed copies are invalid");
-        }
         if (current.conflict) {
             throw error::journal_corrupt_and_unable_to_recover(
                 "journal header copies disagree at the highest generation");
+        }
+        if (!current.valid) {
+            throw error::journal_corrupt_and_unable_to_recover(
+                "journal initialization is missing or both checksummed copies are invalid");
         }
         if (current.header.state == JournalClean) {
             if (!current.normalized) write_clean_pair(volume, current.header.sequence);

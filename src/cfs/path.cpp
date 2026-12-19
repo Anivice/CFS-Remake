@@ -1,10 +1,11 @@
 #include "path.h"
 
 #include <filesystem>
+#include <stdexcept>
 
 namespace cfs::path
 {
-    std::vector<std::string> split(const std::string &path) noexcept
+    std::vector<std::string> split(const std::string &path)
     {
         std::vector<std::string> result;
         std::string buf;
@@ -24,6 +25,8 @@ namespace cfs::path
         };
         for (const char c : path)
         {
+            // Directory names are NUL-terminated on disk.
+            if (c == '\0') throw std::invalid_argument("embedded NUL in CFS path");
             if (c == '/') { commit(); continue; }
             buf += c;
         }

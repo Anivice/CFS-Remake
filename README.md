@@ -90,14 +90,19 @@ Commit ordering is:
 5. write Clean to both header slots.
 
 Prepared retires the previous Clean copies before any commit becomes visible.
-Only both Committed copies permit home checkpointing. Recovery chooses the
-highest valid header sequence; at the same sequence Committed wins over Clean so
-an idempotent replay is safe while both copies are being cleaned. A highest
-Prepared generation is a transaction that never committed and is discarded; a
-matching Clean+Prepared pair at one generation is an explicit conflict. Missing
-or both-invalid initialized headers throw `journal_corrupt_and_unable_to_recover`;
-an unreadable log is never mistaken for an unused one. One damaged copy can be
-repaired from its checksummed peer. Mount runs recovery in the `Volume`
+Checkpointing starts after both Committed copies are durable. Recovery uses
+the highest valid sequence. At that sequence, Committed takes precedence
+over Clean and Prepared, so replay can resume after interrupted cleanup.
+Prepared and Committed must describe the same payload when both are present.
+Recovery rejects conflicting records before writing any home blocks.
+
+A lone Prepared state means the transaction never committed. A Clean and
+Prepared pair at the same sequence means cleanup was interrupted after
+discard or durable replay. Recovery finishes cleanup in either case.
+If one header is invalid, recovery replaces that slot first to preserve the
+surviving copy during a torn repair. If neither header is valid, recovery
+throws `journal_corrupt_and_unable_to_recover`. Sequence numbers never wrap.
+Mount runs recovery in the `Volume`
 constructor before exposing the volume.
 
 For `J` journal blocks, `B` bytes per block and `D` distinct dirty home blocks

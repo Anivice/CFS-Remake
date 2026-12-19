@@ -444,4 +444,37 @@ CFS_TEST(filesystem_invalid_ranges_leave_data_unchanged)
     CFS_CHECK_EQ(read_file(fs, "/file"), std::string("abc"));
 }
 
+CFS_TEST(filesystem_same_path_rename_validates_source_and_flags)
+{
+    test::TempVolume disk(1024 * 1024);
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK_EQ(fs.do_rename("/missing", "/missing", 1), -ENOENT);
+    CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+    CFS_CHECK_EQ(fs.do_rename("/file", "/file", 2), -EINVAL);
+    CFS_CHECK_EQ(fs.do_rename("/file", "/./file", 1), 0);
+    CFS_CHECK_EQ(fs.do_rename("/file", "/file", 0), -EEXIST);
+}
+
+CFS_TEST(filesystem_embedded_nul_cannot_corrupt_directory_entries)
+{
+    test::TempVolume disk(1024 * 1024);
+    const std::string bad("/file\0suffix", 12);
+    {
+        FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+        CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+        CFS_CHECK_EQ(fs.do_write("/file", "safe", 4, 0), 4);
+        // Reclaim obsolete blocks from setup before checking rejected operations.
+        CFS_CHECK_EQ(fs.do_flush(), 0);
+        CFS_CHECK(SnapshotMaintenance(fs).check().ok());
+        CFS_CHECK_EQ(fs.do_create(bad, 0644), -EINVAL);
+        CFS_CHECK_EQ(fs.do_mkdir(bad, 0755), -EINVAL);
+        CFS_CHECK_EQ(fs.do_symlink("/file", bad), -EINVAL);
+        CFS_CHECK_EQ(fs.do_rename("/file", bad, 1), -EINVAL);
+        CFS_CHECK_EQ(fs.do_unlink(bad + "/../file"), -EINVAL);
+    }
+    FileSystem reopened(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK_EQ(read_file(reopened, "/file"), std::string("safe"));
+    CFS_CHECK(SnapshotMaintenance(reopened).check().ok());
+}
+
 CFS_TEST_MAIN()

@@ -33,7 +33,7 @@ void cfs::Inode::save_dentry_unblocked()
     for (const auto & [string, inode] : dentry_map_)
     {
         for (const auto c : string) { buffer_.push_back(c); }
-        buffer_.push_back(0); // null terminated string TODO: DO NOT ALLOW ANY CREATION OF NULL TERMINATED DENTRY NAME
+        buffer_.push_back(0); // NUL-terminated directory name
         save_bytes(inode);
     }
 

@@ -188,13 +188,10 @@ static int fuse_do_ioctl(const char *, const unsigned int cmd, void *,
 static int fuse_do_rename(const char *path, const char *name, unsigned int flags)
 {
     set_thread_name("fuse_do_rename");
-    if (flags == RENAME_NOREPLACE) {
-        return cfs_entity_ptr->do_rename(path, name, 0);
-    } else if (flags == RENAME_EXCHANGE) {
-        return cfs_entity_ptr->do_rename(path, name, 1);
-    } else {
-        return cfs_entity_ptr->do_rename(path, name, 1); // default
-    }
+    if (flags == 0) return cfs_entity_ptr->do_rename(path, name, 1);
+    if (flags == RENAME_NOREPLACE) return cfs_entity_ptr->do_rename(path, name, 0);
+    // Exchange and whiteout cannot safely be emulated by replacing the target.
+    return -EINVAL;
 }
 
 static int fuse_do_fallocate(const char *path, const int mode, const off_t offset, const off_t length,
