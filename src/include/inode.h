@@ -228,6 +228,8 @@ namespace cfs
         /// @param name snapshot name
         void revert(const std::string & name);
 
+    private:
+        /// Offline-only maintenance operation; access is granted to SnapshotMaintenance.
         void delete_snapshot(const std::string & name);
     };
 
