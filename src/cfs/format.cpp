@@ -128,7 +128,9 @@ cfs::Superblock make_head(const uint64_t file_size, const uint64_t block_size, c
         throw error::invalid_argument("Not enough space");
     }
     const uint64_t body_size           = head.static_info.blocks - cfs_header_copies; // four head and four tail copies
-    const uint64_t journaling_section_size = std::max<uint64_t>(body_size / 100, 32);
+    // The redo log has to hold every dirty home block of one transaction
+    // (indexes plus full images), so keep a bounded but useful 20% region.
+    const uint64_t journaling_section_size = std::max<uint64_t>(body_size / 5, 64);
     if (body_size <= journaling_section_size) {
         throw error::invalid_argument("Not enough space");
     }
@@ -164,11 +166,9 @@ cfs::Superblock make_head(const uint64_t file_size, const uint64_t block_size, c
     head.static_info.journal_start = block_offset;
     head.static_info.journal_end   = head.static_info.blocks - cfs_header_copies_per_side;
 
-    // ────── checksum & timestamps ──────
-    const auto now = utils::get_timestamp();
-    head.runtime_info.mount_timestamp = head.runtime_info.last_check_timestamp = now;
-
-    head.runtime_info.allocated_non_cow_blocks = 1; // root
+    // ────── checksum ──────
+    head.runtime_info.last_allocated_block = 0;
+    head.runtime_info.root_inode_pointer = 0;
 
     seal_superblock(head);
     cat_header(head);
@@ -250,7 +250,6 @@ void cfs::make_cfs(const std::string &path_to_block_file, const uint64_t block_s
     {
         .block_status = BlockStatus::Available,
         .block_type = BlockType::IndexNode,
-        .block_type_cow = 0,
         .allocation_oom_scan_per_refresh_count = 0,
         .block_checksum = utils::arithmetic::hash22(reinterpret_cast<const uint8_t *>(root.data()), root.size()),
     });

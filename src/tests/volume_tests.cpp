@@ -1,6 +1,7 @@
 #include "test_framework.h"
 #include "test_fixtures.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -99,19 +100,12 @@ CFS_TEST(volume_sync_is_block_scoped_and_on_demand)
     auto storage = std::make_unique<RecordingStorage>(state);
     cfs::Volume volume(std::move(storage));
     const std::uint64_t block_size = volume.static_info_.block_size;
-    const std::uint64_t last_block = volume.static_info_.blocks - 1;
+    const auto blocks = volume.static_info_.blocks;
 
-    // Constructing a Volume updates four head and four tail header copies.
+    // Opening a volume validates headers and attaches no pending update.
     CFS_CHECK(state.syncs.empty());
     volume.sync();
-    CFS_CHECK_EQ(state.syncs.size(), cfs_header_copies);
-    for (std::uint64_t i = 0; i < cfs_header_copies; ++i) {
-        const std::uint64_t block = i < cfs_header_copies_per_side
-            ? i
-            : last_block + 1 - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
-        CFS_CHECK_EQ(state.syncs[i].offset, block * block_size);
-        CFS_CHECK_EQ(state.syncs[i].length, block_size);
-    }
+    CFS_CHECK(state.syncs.empty());
 
     state.syncs.clear();
     {
@@ -144,16 +138,20 @@ CFS_TEST(volume_sync_is_block_scoped_and_on_demand)
     volume.sync();
     CFS_CHECK(state.syncs.empty());
 
+    // Header updates go to the inactive bank only: four block ranges.
     state.syncs.clear();
     const auto root = volume.header.get_info<RootInodePointerField>();
     volume.header.set_info<RootInodePointerField>(root);
     volume.sync();
-    CFS_CHECK_EQ(state.syncs.size(), cfs_header_copies);
-    for (std::uint64_t i = 0; i < cfs_header_copies; ++i) {
-        const std::uint64_t block = i < cfs_header_copies_per_side
-            ? i
-            : last_block + 1 - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
-        CFS_CHECK_EQ(state.syncs[i].offset, block * block_size);
+    CFS_CHECK_EQ(state.syncs.size(), std::size_t(cfs_header_copies_per_bank));
+    std::vector<std::uint64_t> expected;
+    for (std::uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
+        expected.push_back(cfs::header_copy_block(1, slot, blocks) * block_size);
+    }
+    std::sort(expected.begin(), expected.end());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        CFS_CHECK_EQ(state.syncs[i].offset, expected[i]);
+        CFS_CHECK_EQ(state.syncs[i].length, block_size);
     }
 }
 
@@ -163,6 +161,7 @@ CFS_TEST(volume_sync_failure_keeps_the_blocks_dirty)
     RecordingState state = make_recording_state(disk.path());
     cfs::Volume volume(std::make_unique<RecordingStorage>(state));
 
+    volume.mark_dirty(7);
     state.fail_next = true;
     bool failed = false;
     try {
@@ -174,16 +173,14 @@ CFS_TEST(volume_sync_failure_keeps_the_blocks_dirty)
     CFS_CHECK(state.syncs.empty());
 
     volume.sync();
-    CFS_CHECK_EQ(state.syncs.size(), cfs_header_copies);
-    CFS_CHECK_EQ(state.syncs.front().offset, std::uint64_t(0));
-    CFS_CHECK_EQ(state.syncs.back().offset,
-                 (volume.static_info_.blocks - 1) * volume.static_info_.block_size);
+    CFS_CHECK_EQ(state.syncs.size(), std::size_t(1));
+    CFS_CHECK_EQ(state.syncs.front().offset,
+        std::uint64_t(7) * volume.static_info_.block_size);
 
     state.syncs.clear();
     volume.sync();
     CFS_CHECK(state.syncs.empty());
 }
-
 CFS_TEST(volume_memory_can_back_filesystem_operations)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);

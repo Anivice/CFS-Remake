@@ -1,11 +1,13 @@
 #include "volume.h"
 #include "cfs_format.h"
 #include "error.h"
+#include "journal.h"
 #include "utils.h"
 
+#include <algorithm>
 #include <cstring>
-#include <map>
 #include <ranges>
+#include <stdexcept>
 #include <vector>
 
 namespace cfs
@@ -19,9 +21,6 @@ void cfs::Volume::BlockLockTable::LockBitmap::create(const uint64_t size)
             data.resize(bytes, 0);
             data_array_ = data.data();
             return true;
-        }
-        catch (cfs::error::assertion_failed &) {
-            throw;
         }
         catch (...) {
             return false;
@@ -44,68 +43,66 @@ void seal_superblock(Superblock & superblock) noexcept
     superblock.checksum = superblock_checksum(superblock);
 }
 
-cfs::Superblock::RuntimeInfo cfs::Volume::HeaderAccessor::load()
-{
-    return fs_head->runtime_info;
-}
-
 void cfs::Volume::HeaderAccessor::set(const Superblock::RuntimeInfo & info)
 {
-    Superblock updated = *fs_head;
+    Superblock updated = logical_;
     updated.runtime_info = info;
     ++updated.generation;
     seal_superblock(updated);
+    logical_ = updated;
 
-    const auto & block_count = parent_->static_info_.blocks;
-    for (uint64_t i = 0; i < cfs_header_copies; ++i) {
-        const uint64_t block = i < cfs_header_copies_per_side
-            ? i
-            : block_count - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
-        auto * destination = reinterpret_cast<Superblock *>(parent_->block_address(block));
-        *destination = updated;
+    // Only the inactive bank is touched.  The committed bank remains a
+    // complete fallback until this pending generation is checkpointed.
+    pending_bank_ = 1 - committed_bank_;
+    dirty_ = true;
+    for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
+        const uint64_t block = header_copy_block(pending_bank_, slot, parent_->static_info_.blocks);
+        std::memcpy(parent_->block_address(block), &updated, sizeof(updated));
         parent_->mark_dirty(block);
     }
-    fs_head = reinterpret_cast<Superblock *>(parent_->block_address(0));
+}
+
+void cfs::Volume::HeaderAccessor::adopt(const Superblock & record, const uint64_t bank)
+{
+    logical_ = record;
+    committed_bank_ = bank;
+    pending_bank_ = 1 - bank;
+    dirty_ = false;
+}
+
+void cfs::Volume::HeaderAccessor::finish_sync() noexcept
+{
+    if (dirty_) {
+        committed_bank_ = pending_bank_;
+        dirty_ = false;
+    }
 }
 
 cfs::Superblock cfs::Volume::HeaderAccessor::get_info()
 {
-    std::lock_guard lock(mtx_);
-    return *fs_head;
+    return logical_;
 }
 
 void cfs::Volume::BlockLockTable::lock(const uint64_t index)
 {
-    auto try_acquire_lock = [&]->bool
-    {
-        std::lock_guard lock(bitmap_mtx_);
-        // release_block_id_this_time = UINT64_MAX;
-        if (bitmap.get_bit(index, false)) {
-            return false;
+    for (;;) {
+        {
+            std::lock_guard guard(bitmap_mtx_);
+            if (!bitmap.get_bit(index)) {
+                bitmap.set_bit(index, true);
+                return;
+            }
         }
-
-        bitmap.set_bit(index, true, false);
-        return true;
-    };
-
-    while (!try_acquire_lock())
-    {
-        std::unique_lock<std::mutex> lock(bitmap_mtx_);
-        cv.wait(lock, [&]->bool { return !bitmap.get_bit(index, false); });
+        std::unique_lock lock(bitmap_mtx_);
+        cv.wait(lock, [&]->bool { return !bitmap.get_bit(index); });
     }
 }
 
 void cfs::Volume::BlockLockTable::unlock(const uint64_t index)
 {
-    try {
-        std::lock_guard lock(bitmap_mtx_);
-        bitmap.set_bit(index, false, false);
-        // release_block_id_this_time = index;
-    }
-    catch (cfs::error::assertion_failed &) {
-        throw;
-    }
-    catch (...) {
+    {
+        std::lock_guard guard(bitmap_mtx_);
+        bitmap.set_bit(index, false);
     }
     cv.notify_all();
 }
@@ -153,8 +150,8 @@ cfs::Volume::Volume(std::unique_ptr<VolumeStorage> storage)
         throw error::cannot_even_read_cfs_header_in_that_small_tiny_file();
     }
 
-    // Header copies live at the first and last four block addresses.  Locate
-    // one valid copy first (normally copy zero); only then is block size known.
+    // Find any complete valid record to learn block geometry.  The final
+    // winner is chosen from the eight expected copies by generation below.
     const Superblock * first_valid = nullptr;
     bool saw_magic = false;
     for (uint64_t offset = 0; offset + sizeof(Superblock) <= storage_size; offset += 512) {
@@ -171,57 +168,70 @@ cfs::Volume::Volume(std::unique_ptr<VolumeStorage> storage)
         throw error::not_even_a_cfs_filesystem();
     }
 
-    const auto block_size = first_valid->static_info.block_size;
-    const auto block_count = first_valid->static_info.blocks;
-
-    std::vector<Superblock> valid_copies;
-    std::vector<uint64_t> valid_blocks;
-    for (uint64_t i = 0; i < cfs_header_copies; ++i) {
-        const uint64_t block = i < cfs_header_copies_per_side
-            ? i
-            : block_count - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
-        const uint64_t offset = block * block_size;
-        if (offset + sizeof(Superblock) > storage_size) continue;
-        Superblock copy{};
-        std::memcpy(&copy, storage_->data() + offset, sizeof(copy));
-        if (is_valid_copy(copy)) {
-            valid_copies.push_back(copy);
-            valid_blocks.push_back(block);
-        }
-    }
-
-    // Four copies at the head and four at the tail.  A candidate needs a
-    // strict majority (at least five of eight) to be accepted.  A torn crash
-    // image without a majority is left to fsck instead of guessing.
-    std::size_t winner = valid_copies.size();
-    for (std::size_t i = 0; i < valid_copies.size(); ++i) {
-        std::size_t votes = 0;
-        for (std::size_t j = 0; j < valid_copies.size(); ++j) {
-            if (std::memcmp(&valid_copies[i], &valid_copies[j], sizeof(Superblock)) == 0) ++votes;
-        }
-        if (votes >= (cfs_header_copies / 2 + 1)) {
-            winner = i;
-            break;
-        }
-    }
-    if (winner == valid_copies.size()) {
+    *const_cast<Superblock::StaticInfo *>(&static_info_) = first_valid->static_info;
+    if (static_info_.blocks * static_info_.block_size > storage_size) {
         throw error::filesystem_head_corrupt_and_unable_to_recover();
     }
-
-    const Superblock & canonical = valid_copies[winner];
-    *const_cast<Superblock::StaticInfo *>(&static_info_) = canonical.static_info;
-
-    header.parent_ = this;
-    header.fs_head = reinterpret_cast<Superblock *>(storage_->data() + valid_blocks[winner] * block_size);
-    *const_cast<uint64_t *>(&bitlocker_.blocks_) = static_info_.blocks;
+    // One extra bit after the real block range is the stable root gate.
+    *const_cast<uint64_t *>(&bitlocker_.blocks_) = static_info_.blocks + 1;
     bitlocker_.init();
 
-    // Update the runtime state and write every copy with a new generation.
-    // This also repairs the minority/invalid copies after a majority vote.
-    decltype(Superblock::RuntimeInfo::flags) flags = { .clean = 0 };
-    static_assert(sizeof(flags) == sizeof(uint64_t));
-    header.set_info<cfs::RuntimeFlagsField>(*reinterpret_cast<uint64_t *>(&flags));
-    header.set_info<MountTimestampField>(utils::get_timestamp());
+    struct SelectedHeader {
+        Superblock record{};
+        uint64_t block = 0;
+        uint64_t bank = 0;
+    };
+
+    auto find_best_header = [&]() -> SelectedHeader {
+        std::vector<SelectedHeader> candidates;
+        for (uint64_t bank = 0; bank < cfs_header_banks; ++bank) {
+            for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
+                const uint64_t block = header_copy_block(bank, slot, static_info_.blocks);
+                Superblock copy{};
+                std::memcpy(&copy, storage_->data() + block * static_info_.block_size, sizeof(copy));
+                if (!is_valid_copy(copy)) continue;
+                if (std::memcmp(&copy.static_info, &static_info_, sizeof(static_info_)) != 0) continue;
+                candidates.push_back({ .record = copy, .block = block, .bank = bank });
+            }
+        }
+        if (candidates.empty()) throw error::filesystem_head_corrupt_and_unable_to_recover();
+
+        SelectedHeader best = candidates.front();
+        for (const auto & candidate : candidates) {
+            if (candidate.record.generation > best.record.generation) {
+                best = candidate;
+            } else if (candidate.record.generation == best.record.generation
+                && std::memcmp(&candidate.record, &best.record, sizeof(Superblock)) != 0) {
+                throw error::filesystem_head_corrupt_and_unable_to_recover();
+            }
+        }
+        return best;
+    };
+
+    SelectedHeader best = find_best_header();
+    header.parent_ = this;
+    header.adopt(best.record, best.bank);
+
+    // Replay a committed write-ahead transaction before exposing the Volume.
+    // Replay may install a newer header bank; choose again afterwards so that
+    // the in-memory logical superblock matches the recovered image.
+    Journal::replay_pending(*this);
+    best = find_best_header();
+    header.adopt(best.record, best.bank);
+
+    // Repair any corrupt/minority copy inside the winning bank from the valid
+    // record we just adopted. The other bank is left untouched as fallback.
+    bool repaired = false;
+    for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
+        const uint64_t block = header_copy_block(best.bank, slot, static_info_.blocks);
+        if (std::memcmp(storage_->data() + block * static_info_.block_size,
+                &best.record, sizeof(best.record)) == 0) continue;
+        std::memcpy(storage_->data() + block * static_info_.block_size,
+            &best.record, sizeof(best.record));
+        storage_->sync(block * static_info_.block_size, static_info_.block_size);
+        repaired = true;
+    }
+    if (repaired) storage_->barrier();
 }
 
 char * cfs::Volume::block_address(const uint64_t index) noexcept
@@ -232,28 +242,38 @@ char * cfs::Volume::block_address(const uint64_t index) noexcept
 void cfs::Volume::mark_dirty(const uint64_t index)
 {
     cfs_assert_simple(index < static_info_.blocks);
-    std::lock_guard lock(dirty_mutex_);
     dirty_blocks_.insert(index);
 }
 
 void cfs::Volume::sync()
 {
-    std::set<uint64_t> blocks;
-    {
-        std::lock_guard lock(dirty_mutex_);
-        blocks.swap(dirty_blocks_);
+    if (sync_poisoned_) {
+        throw std::runtime_error("volume has an unresolved write error; remount to recover");
     }
 
+    if (journal_ != nullptr) {
+        journal_->commit();
+        return;
+    }
+
+    if (dirty_blocks_.empty()) {
+        header.finish_sync();
+        return;
+    }
+
+    auto blocks = dirty_blocks_;
     auto next = blocks.begin();
     try {
         for (; next != blocks.end(); ++next) {
             storage_->sync(*next * static_info_.block_size, static_info_.block_size);
         }
+        storage_->barrier();
     } catch (...) {
-        std::lock_guard lock(dirty_mutex_);
         dirty_blocks_.insert(next, blocks.end());
         throw;
     }
+    dirty_blocks_.clear();
+    header.finish_sync();
 }
 
 cfs::Volume::BlockLock cfs::Volume::lock(const uint64_t index)
@@ -262,15 +282,19 @@ cfs::Volume::BlockLock cfs::Volume::lock(const uint64_t index)
     return { this, block_address(index), index, static_info_.block_size };
 }
 
+cfs::Volume::BlockLock cfs::Volume::root_guard()
+{
+    return { this, block_address(0), static_info_.blocks, static_info_.block_size };
+}
+
 cfs::Volume::~Volume() noexcept
 {
+    if (sync_poisoned_) return;
     try {
-        decltype(Superblock::RuntimeInfo::flags) flags = { .clean = 1 };
-        static_assert(sizeof(flags) == sizeof(uint64_t));
-        header.set_info<cfs::RuntimeFlagsField>(*reinterpret_cast<uint64_t *>(&flags));
         sync();
     } catch (std::exception & e) {
         elog(e.what(), "\n");
+    } catch (...) {
     }
 }
 }

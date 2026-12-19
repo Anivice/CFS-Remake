@@ -3,7 +3,6 @@
 
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -14,57 +13,48 @@
 
 namespace cfs
 {
-class Journal;
-    class BlockStatusField { };    // => BlockStatus
-    class BlockTypeField { };      // => BlockType
-    class BlockTypeCowField { };
+    class Journal;
+    class BlockStatusField { };
+    class BlockTypeField { };
     class OomScanCountField { };
     class BlockChecksumField { };
 
-    class BlockAttributeTable {
+    class BlockAttributeTable
+    {
         Volume * parent_fs_governor_;
-        Journal * journal_;
+        // Every logical attribute index has a lock bit; pages themselves are
+        // protected by the block lock while a locked entry exists.
         cfs::Volume::BlockLockTable location_lock_;
-        // std::atomic_bool dirty_ = false;
 
     public:
-        // bool dirty() { return dirty_; }
-
         /// Copy the whole attribute table as it is stored on disk.
         std::vector<uint8_t> dump()
         {
-            const uint64_t map_len = parent_fs_governor_->static_info_.data_table_end - parent_fs_governor_->static_info_.data_table_start;
-            std::vector<uint32_t> entries;
-            entries.reserve(map_len);
-            for (uint64_t i = 0; i < map_len; i++)
-            {
-                uint32_t it = 0;
-                *reinterpret_cast<BlockAttribute *>(&it) = get(i);
-                entries.push_back(it);
-            }
-
+            const uint64_t map_len = parent_fs_governor_->static_info_.data_table_end
+                - parent_fs_governor_->static_info_.data_table_start;
             std::vector<uint8_t> bytes(map_len * sizeof(uint32_t), 0);
-            std::memcpy(bytes.data(), entries.data(), bytes.size());
+            for (uint64_t i = 0; i < map_len; i++) {
+                uint32_t raw = 0;
+                *reinterpret_cast<BlockAttribute *>(&raw) = get(i);
+                std::memcpy(bytes.data() + i * sizeof(uint32_t), &raw, sizeof(raw));
+            }
             return bytes;
         }
 
-        explicit BlockAttributeTable(Volume * parent_fs_governor, Journal * journal);
+        explicit BlockAttributeTable(Volume * parent_fs_governor, Journal * journal = nullptr);
 
         class LockedEntry {
-            BlockAttribute before_ { };
+            BlockAttribute before_{};
             BlockAttributeTable * parent_;
-
-        public:
             BlockAttribute * data_;
-            BlockAttribute * operator->() const { return data_; }
-            BlockAttribute & operator*() const { return *data_; }
-
-        private:
             const uint64_t index_;
             uint64_t page_ = 0;
+
             explicit LockedEntry(BlockAttributeTable * parent, uint64_t index);
 
         public:
+            [[nodiscard]] BlockAttribute * operator->() const { return data_; }
+            [[nodiscard]] BlockAttribute & operator*() const { return *data_; }
             ~LockedEntry();
 
             friend class BlockAttributeTable;
@@ -80,7 +70,6 @@ class Journal;
         template < typename Type >
         requires (std::is_same_v<Type, BlockStatusField>
             || std::is_same_v<Type, BlockTypeField>
-            || std::is_same_v<Type, BlockTypeCowField>
             || std::is_same_v<Type, OomScanCountField>
             || std::is_same_v<Type, BlockChecksumField>)
         uint32_t get(uint64_t index);
@@ -88,28 +77,9 @@ class Journal;
         template < typename Type >
         requires (std::is_same_v<Type, BlockStatusField>
             || std::is_same_v<Type, BlockTypeField>
-            || std::is_same_v<Type, BlockTypeCowField>
             || std::is_same_v<Type, OomScanCountField>
             || std::is_same_v<Type, BlockChecksumField>)
         void set(uint64_t index, uint32_t value);
-
-        /// move value
-        /// @tparam Type1 From
-        /// @tparam Type2 To
-        /// @param index Block Index
-        template < typename Type1, typename Type2 >
-        requires (
-               std::is_same_v<Type1, BlockStatusField>
-            || std::is_same_v<Type1, BlockTypeField>
-            || std::is_same_v<Type1, BlockTypeCowField>
-            || std::is_same_v<Type1, OomScanCountField>
-            || std::is_same_v<Type1, BlockChecksumField>
-            || std::is_same_v<Type2, BlockStatusField>
-            || std::is_same_v<Type2, BlockTypeField>
-            || std::is_same_v<Type2, BlockTypeCowField>
-            || std::is_same_v<Type2, OomScanCountField>
-            || std::is_same_v<Type2, BlockChecksumField>)
-        void move(uint64_t index);
 
         template < typename Type >
         requires (std::is_same_v<Type, OomScanCountField>)
@@ -130,127 +100,28 @@ class Journal;
     template<typename Type>
     requires (std::is_same_v<Type, BlockStatusField>
         || std::is_same_v<Type, BlockTypeField>
-        || std::is_same_v<Type, BlockTypeCowField>
         || std::is_same_v<Type, OomScanCountField>
         || std::is_same_v<Type, BlockChecksumField>)
     uint32_t BlockAttributeTable::get(const uint64_t index)
     {
-        if constexpr (std::is_same_v<Type, BlockStatusField>) {
-            return lock(index)->block_status;
-        }
-        else if constexpr (std::is_same_v<Type, BlockTypeField>) {
-            return lock(index)->block_type;
-        }
-        else if constexpr (std::is_same_v<Type, BlockTypeCowField>) {
-            return lock(index)->block_type_cow;
-        }
-        else if constexpr (std::is_same_v<Type, OomScanCountField>) {
-            return lock(index)->allocation_oom_scan_per_refresh_count;
-        }
-        else if constexpr (std::is_same_v<Type, BlockChecksumField>) {
-            return lock(index)->block_checksum;
-        }
-        else {
-            // already guarded in requires
-            return 0;
-        }
+        if constexpr (std::is_same_v<Type, BlockStatusField>) return lock(index)->block_status;
+        else if constexpr (std::is_same_v<Type, BlockTypeField>) return lock(index)->block_type;
+        else if constexpr (std::is_same_v<Type, OomScanCountField>) return lock(index)->allocation_oom_scan_per_refresh_count;
+        else return lock(index)->block_checksum;
     }
 
     template<typename Type>
     requires (std::is_same_v<Type, BlockStatusField>
-    || std::is_same_v<Type, BlockTypeField>
-    || std::is_same_v<Type, BlockTypeCowField>
-    || std::is_same_v<Type, OomScanCountField>
-    || std::is_same_v<Type, BlockChecksumField>)
+        || std::is_same_v<Type, BlockTypeField>
+        || std::is_same_v<Type, OomScanCountField>
+        || std::is_same_v<Type, BlockChecksumField>)
     void BlockAttributeTable::set(const uint64_t index, const uint32_t value)
     {
         auto lock_ = lock(index);
-        // if (!lock_->newly_allocated_thus_no_cow) {
-            // dirty_ = true;
-        // }
-
-        if constexpr (std::is_same_v<Type, BlockStatusField>) {
-            lock_->block_status = value;
-        }
-        else if constexpr (std::is_same_v<Type, BlockTypeField>) {
-            if (value == BlockType::CowRedundancy && lock_->block_type != BlockType::CowRedundancy) {
-                this->parent_fs_governor_->header.dec<AllocatedNonCowBlocksField>();
-            } else if (value != BlockType::CowRedundancy && lock_->block_type == BlockType::CowRedundancy) {
-                this->parent_fs_governor_->header.inc<AllocatedNonCowBlocksField>();
-            }
-
-            lock_->block_type = value;
-        }
-        else if constexpr (std::is_same_v<Type, BlockTypeCowField>) {
-            lock_->block_type_cow = value;
-        }
-        else if constexpr (std::is_same_v<Type, OomScanCountField>) {
-            lock_->allocation_oom_scan_per_refresh_count = value;
-        }
-        else if constexpr (std::is_same_v<Type, BlockChecksumField>) {
-            lock_->block_checksum = value;
-        }
-        else {
-            // already guarded in requires
-        }
-    }
-
-    template<typename Type1, typename Type2>
-    requires (
-       std::is_same_v<Type1, BlockStatusField>
-    || std::is_same_v<Type1, BlockTypeField>
-    || std::is_same_v<Type1, BlockTypeCowField>
-    || std::is_same_v<Type1, OomScanCountField>
-    || std::is_same_v<Type1, BlockChecksumField>
-    || std::is_same_v<Type2, BlockStatusField>
-    || std::is_same_v<Type2, BlockTypeField>
-    || std::is_same_v<Type2, BlockTypeCowField>
-    || std::is_same_v<Type2, OomScanCountField>
-    || std::is_same_v<Type2, BlockChecksumField>)
-    void BlockAttributeTable::move(const uint64_t index)
-    {
-        auto lock_ = lock(index);
-        // if (!lock_->newly_allocated_thus_no_cow) {
-            // dirty_ = true;
-        // }
-        uint32_t val{};
-        if constexpr (std::is_same_v<Type1, BlockStatusField>) {
-            val = lock_->block_status;
-        }
-        else if constexpr (std::is_same_v<Type1, BlockTypeField>) {
-            val = lock_->block_type;
-        }
-        else if constexpr (std::is_same_v<Type1, BlockTypeCowField>) {
-            val = lock_->block_type_cow;
-        }
-        else if constexpr (std::is_same_v<Type1, OomScanCountField>) {
-            val = lock_->allocation_oom_scan_per_refresh_count;
-        }
-        else if constexpr (std::is_same_v<Type1, BlockChecksumField>) {
-            val = lock_->block_checksum;
-        }
-        else {
-            // already guarded in requires
-        }
-
-        if constexpr (std::is_same_v<Type2, BlockStatusField>) {
-            lock_->block_status = val ;
-        }
-        else if constexpr (std::is_same_v<Type2, BlockTypeField>) {
-            lock_->block_type = val ;
-        }
-        else if constexpr (std::is_same_v<Type2, BlockTypeCowField>) {
-            lock_->block_type_cow = val ;
-        }
-        else if constexpr (std::is_same_v<Type2, OomScanCountField>) {
-            lock_->allocation_oom_scan_per_refresh_count = val ;
-        }
-        else if constexpr (std::is_same_v<Type2, BlockChecksumField>) {
-            lock_->block_checksum = val ;
-        }
-        else {
-            // already guarded in requires
-        }
+        if constexpr (std::is_same_v<Type, BlockStatusField>) lock_->block_status = value;
+        else if constexpr (std::is_same_v<Type, BlockTypeField>) lock_->block_type = value;
+        else if constexpr (std::is_same_v<Type, OomScanCountField>) lock_->allocation_oom_scan_per_refresh_count = value;
+        else lock_->block_checksum = value;
     }
 
     template<typename Type>
@@ -258,13 +129,8 @@ class Journal;
     void BlockAttributeTable::inc(const uint64_t index, const uint32_t value)
     {
         const auto lock_ = lock(index);
-        if constexpr (std::is_same_v<Type, OomScanCountField>) {
-            if ((lock_->allocation_oom_scan_per_refresh_count + value) <= 0xF) { // only 4 bits
-                lock_->allocation_oom_scan_per_refresh_count += value;
-            }
-        }
-        else {
-            // already guarded in requires
+        if ((lock_->allocation_oom_scan_per_refresh_count + value) <= 0xF) {
+            lock_->allocation_oom_scan_per_refresh_count += value;
         }
     }
 
@@ -273,14 +139,9 @@ class Journal;
     void BlockAttributeTable::dec(const uint64_t index, const uint32_t value)
     {
         const auto lock_ = lock(index);
-        if constexpr (std::is_same_v<Type, OomScanCountField>) {
-            lock_->allocation_oom_scan_per_refresh_count =
-                lock_->allocation_oom_scan_per_refresh_count > value
-                    ? lock_->allocation_oom_scan_per_refresh_count - value : 0;
-        }
-        else {
-            // already guarded in requires
-        }
+        lock_->allocation_oom_scan_per_refresh_count =
+            lock_->allocation_oom_scan_per_refresh_count > value
+                ? lock_->allocation_oom_scan_per_refresh_count - value : 0;
     }
 }
 

@@ -5,6 +5,8 @@
 #include <unistd.h>
 #include "utils.h"
 
+#include <cerrno>
+
 namespace cfs::io
 {
     MappedFile::~MappedFile() noexcept
@@ -32,8 +34,9 @@ namespace cfs::io
             throw error::FileOpenError("fstat failed for file ", file);
         }
 
-        // Map the entire file into virtual address space
-        data_ = static_cast<char*>(::mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        // Private, writable staging pages. Nothing reaches the file until
+        // sync() explicitly writes the requested range with pwrite().
+        data_ = static_cast<char*>(::mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0));
 
         if (data_ == MAP_FAILED) {
             throw error::FileOpenError("MappedFile failed for file ", file);
@@ -55,17 +58,23 @@ namespace cfs::io
     void MappedFile::sync(const std::uint64_t offset, const std::uint64_t length)
     {
         cfs_assert_simple(offset <= size_ && length <= size_ - offset);
+        if (length == 0) return;
 
-        if (length == 0) {
-            return;
+        // MAP_PRIVATE pages are the volatile staging buffer. sync() copies the
+        // requested range with pwrite; barrier() orders it with fsync.
+        const char * source = static_cast<const char *>(data_) + offset;
+        std::uint64_t done = 0;
+        while (done < length) {
+            const ssize_t written = ::pwrite(fd, source + done, length - done,
+                static_cast<off_t>(offset + done));
+            if (written < 0 && errno == EINTR) continue;
+            cfs_assert_simple(written > 0);
+            done += static_cast<std::uint64_t>(written);
         }
+    }
 
-        const auto page_size = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
-        const auto page_mask = page_size - 1;
-        const std::uint64_t begin = offset & ~page_mask;
-        const std::uint64_t aligned_end = (offset + length + page_mask) & ~page_mask;
-        const std::uint64_t end = aligned_end < size_ ? aligned_end : size_;
-
-        cfs_assert_simple(::msync(static_cast<char *>(data_) + begin, end - begin, MS_SYNC) == 0);
+    void MappedFile::barrier()
+    {
+        cfs_assert_simple(::fsync(fd) == 0);
     }
 }

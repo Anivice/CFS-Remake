@@ -2,7 +2,9 @@
 #include "test_fixtures.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <thread>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -365,6 +367,38 @@ CFS_TEST(filesystem_replace_reclaims_old_file)
     const auto report = SnapshotMaintenance(fs).repair();
     CFS_CHECK_EQ(report.missing_allocations, std::uint64_t(0));
     CFS_CHECK_EQ(fs.do_fstat().f_bfree, after.f_bfree);
+}
+
+CFS_TEST(filesystem_public_operations_are_serialised_by_the_root_lock)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    constexpr int thread_count = 4;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < thread_count; ++t) {
+        threads.emplace_back([&fs, &failures, t] {
+            const std::string directory = "/thread-" + std::to_string(t);
+            const std::string file = directory + "/file";
+            if (fs.do_mkdir(directory, 0755) != 0) ++failures;
+            if (fs.do_create(file, 0644) != 0) ++failures;
+            for (int i = 0; i < 8; ++i) {
+                const std::string payload(64, static_cast<char>('a' + t));
+                if (fs.do_write(file, payload.data(), payload.size(), 0)
+                    != static_cast<int>(payload.size())) ++failures;
+                char actual[64]{};
+                if (fs.do_read(file, actual, sizeof(actual), 0)
+                    != static_cast<int>(payload.size())) ++failures;
+                if (std::string(actual, sizeof(actual)) != payload) ++failures;
+            }
+        });
+    }
+    for (auto & thread : threads) thread.join();
+    CFS_CHECK_EQ(failures.load(), 0);
+    for (int t = 0; t < thread_count; ++t) {
+        CFS_CHECK_EQ(read_file(fs, "/thread-" + std::to_string(t) + "/file"),
+            std::string(64, static_cast<char>('a' + t)));
+    }
 }
 
 CFS_TEST_MAIN()

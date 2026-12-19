@@ -63,9 +63,11 @@ CFS_TEST(snapshot_multiple_generations_and_rollback_on_memory)
     CFS_CHECK_EQ(fs->do_create("/file", 0644), 0);
     CFS_CHECK_EQ(fs->do_write("/file", "version 1", 9, 0), 9);
     CFS_CHECK_EQ(fs->do_snapshot("s1"), 0);
+    CFS_CHECK_EQ(SnapshotMaintenance(*fs).check().status_mismatches, std::uint64_t(0));
 
     CFS_CHECK_EQ(fs->do_write("/file", "version 2", 9, 0), 9);
     CFS_CHECK_EQ(fs->do_snapshot("s2"), 0);
+    CFS_CHECK_EQ(SnapshotMaintenance(*fs).check().status_mismatches, std::uint64_t(0));
 
     CFS_CHECK_EQ(fs->do_write("/file", "version 3", 9, 0), 9);
     CFS_CHECK_EQ(read_text(*fs, "/file"), std::string("version 3"));
@@ -73,6 +75,7 @@ CFS_TEST(snapshot_multiple_generations_and_rollback_on_memory)
     CFS_CHECK_EQ(read_text(*fs, "/s2/file"), std::string("version 2"));
 
     CFS_CHECK_EQ(fs->do_rollback("s1"), 0);
+    CFS_CHECK_EQ(SnapshotMaintenance(*fs).check().status_mismatches, std::uint64_t(0));
     CFS_CHECK_EQ(read_text(*fs, "/file"), std::string("version 1"));
     std::vector<std::string> entries;
     CFS_CHECK_EQ(fs->do_readdir("/", entries), 0);

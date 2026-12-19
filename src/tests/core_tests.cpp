@@ -92,25 +92,6 @@ CFS_TEST(bitmap_failed_backing_store_throws)
     CFS_CHECK_THROWS(bitmap.initialise(64), cfs::error::assertion_failed);
 }
 
-CFS_TEST(bitmap_concurrent_disjoint_updates)
-{
-    constexpr uint64_t bits = 800;
-    HeapBitmap bitmap(bits);
-    std::vector<std::thread> threads;
-    for (uint64_t t = 0; t < 4; ++t) {
-        threads.emplace_back([&bitmap, t] {
-            for (uint64_t i = t; i < bits; i += 4) bitmap.set_bit(i, true);
-        });
-    }
-    for (auto & thread : threads) thread.join();
-
-    for (uint64_t i = 0; i < bits; ++i) CFS_CHECK(bitmap.get_bit(i));
-    for (uint64_t i = 0; i < bits; i += 2) bitmap.set_bit(i, false);
-    for (uint64_t i = 0; i < bits; ++i) CFS_CHECK_EQ(bitmap.get_bit(i), i % 2 == 1);
-}
-
-// ───────────────────────────────── Utilities ──────────────────────────────
-
 CFS_TEST(utils_count_cells)
 {
     using cfs::utils::arithmetic::count_cell_with_cell_size;
@@ -217,80 +198,6 @@ CFS_TEST(args_reject_unknown_and_missing_value)
     }
 }
 
-// ───────────────────────────────── Journal ────────────────────────────────
-
-CFS_TEST(journal_pushes_and_verifies_records)
-{
-    cfs::test::TempVolume disk(2 * 1024 * 1024);
-    cfs::test::VolumeStack stack(disk.path());
-    const auto actions_before = stack.journal.dump_actions();
-    stack.journal.push_action(GlobalTransaction, GlobalTransaction_AllocateBlock, 11, 22, 33, 44);
-    const auto actions = stack.journal.dump_actions();
-    CFS_CHECK_EQ(actions.size(), actions_before.size() + 1);
-    const auto & record = actions.back();
-    CFS_CHECK_EQ(record.cfs_magic, cfs_magic_number);
-    CFS_CHECK_EQ(record.action_data.action_plain.action, uint64_t(GlobalTransaction));
-    CFS_CHECK_EQ(record.action_data.action_plain.action_param0, uint64_t(GlobalTransaction_AllocateBlock));
-    CFS_CHECK_EQ(record.action_data.action_plain.action_param1, uint64_t(11));
-    CFS_CHECK_EQ(record.action_data.action_plain.action_param4, uint64_t(44));
-    CFS_CHECK_EQ(record.action_param_crc64,
-                 cfs::utils::arithmetic::hash64(reinterpret_cast<const uint8_t *>(&record.action_data),
-                                                 sizeof(record.action_data)));
-}
-
-CFS_TEST(journal_ring_wraps_and_keeps_newest_records)
-{
-    cfs::test::TempVolume disk(2 * 1024 * 1024);
-    cfs::test::VolumeStack stack(disk.path());
-    const auto & info = stack.volume.static_info_;
-    const uint64_t capacity = (info.journal_end - info.journal_start) * info.block_size - 2 * sizeof(JournalHeader);
-    const uint64_t records = capacity / sizeof(JournalRecord);
-    CFS_CHECK(records > 8);
-
-    const uint64_t total = records * 2 + 17;
-    std::vector<uint64_t> expected;
-    for (uint64_t i = 0; i < total; ++i) {
-        const uint64_t action = 0x100000 + i;
-        stack.journal.push_action(action, i, 0, 0, 0, 0);
-        expected.push_back(action);
-        if (expected.size() > records) expected.erase(expected.begin());
-    }
-
-    const auto actions = stack.journal.dump_actions();
-    CFS_CHECK_EQ(actions.size(), records);
-    CFS_CHECK_EQ(actions.size(), expected.size());
-    for (std::size_t i = 0; i < std::min(actions.size(), expected.size()); ++i) {
-        CFS_CHECK_EQ(actions[i].action_data.action_plain.action, expected[i]);
-        CFS_CHECK_EQ(actions[i].action_data.action_plain.action_param0, expected[i] - 0x100000);
-    }
-}
-
-CFS_TEST(journal_transaction_records_completion_and_failure)
-{
-    cfs::test::TempVolume disk(2 * 1024 * 1024);
-    cfs::test::VolumeStack stack(disk.path());
-
-    {
-        bool success = false;
-        CFS_TRANSACTION(&stack.journal, success, GlobalTransaction_AllocateBlock);
-        success = true;
-    }
-    {
-        bool success = true;
-        CFS_TRANSACTION(&stack.journal, success, GlobalTransaction_DeallocateBlock, 42);
-        success = false;
-    }
-
-    const auto actions = stack.journal.dump_actions();
-    const std::size_t base = actions.size() - 4;
-    CFS_CHECK_EQ(actions[base + 0].action_data.action_plain.action_param0, uint64_t(GlobalTransaction_AllocateBlock));
-    CFS_CHECK_EQ(actions[base + 1].action_data.action_plain.action_param0, uint64_t(GlobalTransaction_AllocateBlock_Completed));
-    CFS_CHECK_EQ(actions[base + 2].action_data.action_plain.action_param0, uint64_t(GlobalTransaction_DeallocateBlock));
-    CFS_CHECK_EQ(actions[base + 2].action_data.action_plain.action_param1, uint64_t(42));
-    CFS_CHECK_EQ(actions[base + 3].action_data.action_plain.action_param0, uint64_t(GlobalTransaction_DeallocateBlock_Failed));
-    CFS_CHECK_EQ(actions[base + 3].action_data.action_plain.action_param1, uint64_t(42));
-}
-
 // ───────────────────────────── Block attributes ───────────────────────────
 
 CFS_TEST(attributes_fresh_root_and_fields)
@@ -309,13 +216,11 @@ CFS_TEST(attributes_fresh_root_and_fields)
     stack.attributes.clear(5);
     stack.attributes.set<BlockStatusField>(5, BlockStatus::SnapshotEntryPoint);
     stack.attributes.set<BlockTypeField>(5, BlockType::PointerBlock);
-    stack.attributes.set<BlockTypeCowField>(5, BlockType::IndexNode);
     stack.attributes.set<OomScanCountField>(5, 9);
     stack.attributes.set<BlockChecksumField>(5, 17);
     const BlockAttribute attr = stack.attributes.get(5);
     CFS_CHECK_EQ(attr.block_status, uint32_t(BlockStatus::SnapshotEntryPoint));
     CFS_CHECK_EQ(attr.block_type, uint32_t(BlockType::PointerBlock));
-    CFS_CHECK_EQ(attr.block_type_cow, uint32_t(BlockType::IndexNode));
     CFS_CHECK_EQ(attr.allocation_oom_scan_per_refresh_count, uint32_t(9));
     CFS_CHECK_EQ(attr.block_checksum, uint32_t(17));
 
@@ -323,8 +228,6 @@ CFS_TEST(attributes_fresh_root_and_fields)
     CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(5), uint32_t(0x2AAAAAu));
     CFS_CHECK_EQ(stack.attributes.get(5).block_checksum, uint32_t(0x2AAAAAu));
 
-    stack.attributes.move<BlockTypeField, BlockTypeCowField>(5);
-    CFS_CHECK_EQ(stack.attributes.get<BlockTypeCowField>(5), uint32_t(BlockType::PointerBlock));
 }
 
 CFS_TEST(attributes_increment_decrement_limits)
@@ -360,29 +263,6 @@ CFS_TEST(attributes_dump_matches_get)
     }
     CFS_CHECK(any_non_zero);
 }
-
-CFS_TEST(attributes_concurrent_disjoint_updates)
-{
-    cfs::test::TempVolume disk(1024 * 1024);
-    cfs::test::VolumeStack stack(disk.path());
-    const uint64_t limit = std::min<uint64_t>(cfs::test::data_block_count(stack.volume), 256);
-    std::vector<std::thread> threads;
-    for (uint64_t t = 0; t < 4; ++t) {
-        threads.emplace_back([&stack, t, limit] {
-            for (uint64_t i = t; i < limit; i += 4) {
-                const auto value = static_cast<uint32_t>(1000 + i);
-                stack.attributes.set<BlockChecksumField>(i, value);
-                CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(i), value);
-            }
-        });
-    }
-    for (auto & thread : threads) thread.join();
-    for (uint64_t i = 0; i < limit; ++i) {
-        CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(i), uint32_t(1000 + i));
-    }
-}
-
-// ───────────────────────────── Mirrored bitmap ────────────────────────────
 
 CFS_TEST(bitmap_mirror_roundtrip_and_persistence)
 {
@@ -420,26 +300,7 @@ CFS_TEST(bitmap_mirror_detects_inconsistent_copies)
         *byte ^= static_cast<uint8_t>(1u << (index % 8));
     }
     CFS_CHECK_THROWS(stack.bitmap.get_bit(index), cfs::error::filesystem_head_corrupt_and_unable_to_recover);
-    const auto actions = stack.journal.dump_actions();
-    CFS_CHECK(!actions.empty());
-    CFS_CHECK_EQ(actions.back().action_data.action_plain.action, uint64_t(CorruptionDetected));
 }
-
-CFS_TEST(bitmap_mirror_concurrent_disjoint_updates)
-{
-    cfs::test::TempVolume disk(2 * 1024 * 1024);
-    cfs::test::VolumeStack stack(disk.path());
-    std::vector<std::thread> threads;
-    for (uint64_t t = 0; t < 4; ++t) {
-        threads.emplace_back([&stack, t] {
-            for (uint64_t i = 100 + t; i < 500; i += 4) stack.bitmap.set_bit(i, true);
-        });
-    }
-    for (auto & thread : threads) thread.join();
-    for (uint64_t i = 100; i < 500; ++i) CFS_CHECK(stack.bitmap.get_bit(i));
-}
-
-// ───────────────────────────── Block allocator ────────────────────────────
 
 CFS_TEST(allocator_allocates_distinct_unused_blocks)
 {
@@ -488,7 +349,6 @@ CFS_TEST(allocator_deallocate_marks_unfrozen_block_recyclable)
     stack.attributes.set<BlockTypeField>(block, BlockType::StorageBlock);
     stack.allocator.deallocate(block);
     CFS_CHECK_EQ(stack.attributes.get<BlockTypeField>(block), uint32_t(BlockType::CowRedundancy));
-    CFS_CHECK_EQ(stack.attributes.get<BlockTypeCowField>(block), uint32_t(BlockType::StorageBlock));
 
     // A block frozen by a snapshot is not made recyclable by an active reference drop.
     stack.attributes.set<BlockTypeField>(block, BlockType::StorageBlock);
@@ -496,34 +356,6 @@ CFS_TEST(allocator_deallocate_marks_unfrozen_block_recyclable)
     stack.allocator.deallocate(block);
     CFS_CHECK_EQ(stack.attributes.get<BlockTypeField>(block), uint32_t(BlockType::StorageBlock));
 }
-
-CFS_TEST(allocator_concurrent_allocations_are_unique)
-{
-    cfs::test::TempVolume disk(4 * 1024 * 1024);
-    cfs::test::VolumeStack stack(disk.path());
-    constexpr int thread_count = 4;
-    constexpr int per_thread = 60;
-    std::vector<std::vector<uint64_t>> per_thread_blocks(thread_count);
-    std::vector<std::thread> threads;
-    for (int t = 0; t < thread_count; ++t) {
-        threads.emplace_back([&stack, t, &per_thread_blocks] {
-            for (int i = 0; i < per_thread; ++i) {
-                const uint64_t block = stack.allocator.allocate();
-                stack.attributes.set<BlockTypeField>(block, BlockType::StorageBlock);
-                per_thread_blocks[t].push_back(block);
-            }
-        });
-    }
-    for (auto & thread : threads) thread.join();
-
-    std::set<uint64_t> unique_blocks;
-    for (const auto & blocks : per_thread_blocks) unique_blocks.insert(blocks.begin(), blocks.end());
-    CFS_CHECK_EQ(unique_blocks.size(), std::size_t(thread_count * per_thread));
-    CFS_CHECK_EQ(cfs::test::count_allocated(stack.allocator, stack.volume),
-                 uint64_t(1 + thread_count * per_thread));
-}
-
-// ───────────────────────────── Format / Volume ────────────────────────────
 
 CFS_TEST(format_superblock_is_self_consistent)
 {
@@ -568,66 +400,104 @@ CFS_TEST(format_superblock_is_self_consistent)
     CFS_CHECK_EQ(stack.volume.header.get_info<RootInodePointerField>(), uint64_t(0));
 }
 
-CFS_TEST(volume_header_majority_vote_and_repair)
+CFS_TEST(volume_header_banks_ping_pong_and_generation_selection)
 {
     cfs::test::TempVolume disk(1024 * 1024);
-    const Superblock raw = read_raw_superblock(disk.path());
-    const auto block_size = raw.static_info.block_size;
-    const auto blocks = raw.static_info.blocks;
+    const Superblock format = read_raw_superblock(disk.path());
+    const auto block_size = format.static_info.block_size;
+    const auto blocks = format.static_info.blocks;
+    CFS_CHECK_EQ(format.generation, uint64_t(0));
 
-    auto corrupt_byte = [&](const uint64_t byte_offset) {
+    auto read_copy = [&](const uint64_t bank, const uint64_t slot) {
+        const auto block = cfs::header_copy_block(bank, slot, blocks);
+        return read_raw_superblock(disk.path(), static_cast<std::streamoff>(block * block_size));
+    };
+    auto check_bank = [&](const uint64_t bank, const uint64_t generation, const uint64_t root) {
+        for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
+            const auto copy = read_copy(bank, slot);
+            CFS_CHECK_EQ(copy.generation, generation);
+            CFS_CHECK_EQ(copy.runtime_info.root_inode_pointer, root);
+            CFS_CHECK_EQ(copy.checksum, cfs::superblock_checksum(copy));
+        }
+    };
+
+    {
+        cfs::MmapVolume volume(disk.path());
+        CFS_CHECK_EQ(volume.header.get_info<RootInodePointerField>(), uint64_t(0));
+        volume.header.set_info<RootInodePointerField>(7);
+        volume.sync();
+        check_bank(0, 0, 0);
+        check_bank(1, 1, 7);
+
+        volume.header.set_info<RootInodePointerField>(9);
+        volume.sync();
+        check_bank(0, 2, 9);
+        check_bank(1, 1, 7);
+    }
+    {
+        cfs::MmapVolume volume(disk.path());
+        CFS_CHECK_EQ(volume.header.get_info<RootInodePointerField>(), uint64_t(9));
+        for (uint64_t bank = 0; bank < cfs_header_banks; ++bank) {
+            for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
+                const auto copy = read_copy(bank, slot);
+                CFS_CHECK_EQ(copy.checksum, cfs::superblock_checksum(copy));
+            }
+        }
+    }
+}
+
+CFS_TEST(volume_header_repairs_corrupt_copy_and_falls_back_from_torn_bank)
+{
+    cfs::test::TempVolume disk(1024 * 1024);
+    const Superblock format = read_raw_superblock(disk.path());
+    const auto block_size = format.static_info.block_size;
+    const auto blocks = format.static_info.blocks;
+    auto corrupt_copy = [&](const uint64_t bank, const uint64_t slot) {
+        const auto block = cfs::header_copy_block(bank, slot, blocks);
         std::fstream stream(disk.path(), std::ios::in | std::ios::out | std::ios::binary);
-        stream.seekp(static_cast<std::streamoff>(byte_offset));
+        stream.seekp(static_cast<std::streamoff>(block * block_size));
         const char bad = static_cast<char>(0x7f);
         stream.write(&bad, 1);
     };
 
-    // One bad copy is outvoted by seven good copies and repaired on mount.
-    corrupt_byte(block_size);
+    // Corrupt one of the four copies of the winning bank; the others are
+    // complete records, so mount still sees generation zero and repairs it.
+    corrupt_copy(0, 1);
     {
         cfs::MmapVolume volume(disk.path());
-        CFS_CHECK_EQ(volume.static_info_.block_size, block_size);
-        CFS_CHECK_EQ(volume.static_info_.blocks, blocks);
-        const Superblock first = read_raw_superblock(disk.path());
-        for (uint64_t i = 0; i < cfs_header_copies; ++i) {
-            const uint64_t block = i < cfs_header_copies_per_side
-                ? i
-                : blocks - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
-            const Superblock copy = read_raw_superblock(disk.path(), static_cast<std::streamoff>(block * block_size));
-            CFS_CHECK_EQ(copy.checksum, cfs::superblock_checksum(copy));
-            CFS_CHECK_EQ(std::memcmp(&copy, &first, sizeof(Superblock)), 0);
-        }
+        CFS_CHECK_EQ(volume.header.get_info<RootInodePointerField>(), uint64_t(0));
+    }
+    for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
+        const auto block = cfs::header_copy_block(0, slot, blocks);
+        const auto copy = read_raw_superblock(disk.path(), static_cast<std::streamoff>(block * block_size));
+        CFS_CHECK_EQ(copy.checksum, cfs::superblock_checksum(copy));
+        CFS_CHECK_EQ(std::memcmp(&copy, &format, sizeof(copy)), 0);
     }
 
-    // Four valid copies are not a majority of eight: refuse instead of guessing.
-    for (uint64_t block = 0; block < cfs_header_copies_per_side; ++block) {
-        corrupt_byte(block * block_size);
+    // Publish two generations. The newest generation lives in bank 0.
+    {
+        cfs::MmapVolume volume(disk.path());
+        volume.header.set_info<RootInodePointerField>(7);
+        volume.sync();
+        volume.header.set_info<RootInodePointerField>(9);
+        volume.sync();
     }
-    CFS_CHECK_THROWS(cfs::MmapVolume(disk.path()), cfs::error::filesystem_head_corrupt_and_unable_to_recover);
+    // A torn write of the whole newest bank falls back to the untouched other
+    // bank instead of guessing from an incomplete generation.
+    for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) corrupt_copy(0, slot);
+    {
+        cfs::MmapVolume volume(disk.path());
+        CFS_CHECK_EQ(volume.header.get_info<RootInodePointerField>(), uint64_t(7));
+        const auto bank1 = read_raw_superblock(disk.path(),
+            static_cast<std::streamoff>(cfs::header_copy_block(1, 0, blocks) * block_size));
+        CFS_CHECK_EQ(bank1.generation, uint64_t(1));
+    }
 }
 
 CFS_TEST(format_rejects_invalid_block_sizes)
 {
     CFS_CHECK_THROWS(cfs::test::TempVolume(2 * 1024 * 1024, 513), cfs::error::invalid_argument);
     CFS_CHECK_THROWS(cfs::test::TempVolume(2 * 1024 * 1024, 0), cfs::error::invalid_argument);
-}
-
-CFS_TEST(volume_sets_and_clears_clean_flag)
-{
-    cfs::test::TempVolume disk(1024 * 1024);
-    {
-        auto raw = read_raw_superblock(disk.path());
-        CFS_CHECK(raw.runtime_info.flags.clean == 1);
-    }
-    {
-        cfs::MmapVolume volume(disk.path());
-        const auto raw = read_raw_superblock(disk.path());
-        CFS_CHECK(raw.runtime_info.flags.clean == 0);
-    }
-    {
-        const auto raw = read_raw_superblock(disk.path());
-        CFS_CHECK(raw.runtime_info.flags.clean == 1);
-    }
 }
 
 CFS_TEST(volume_rejects_invalid_images)

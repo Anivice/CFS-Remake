@@ -16,6 +16,7 @@ namespace cfs
     /// inode
     class Inode {
         friend class SnapshotMaintenance;
+        friend class FileSystem;
     protected:
         struct {
             Volume * parent_fs_governor;
@@ -30,7 +31,6 @@ namespace cfs
         const decltype(inode_construct_info_.parent_fs_governor->static_info_) * static_info_; /// static info so I don't have to type
         uint64_t dentry_start_ = 0; /// dentry info offset, for root metadata jump
 
-        std::mutex operation_mutex_;
 #if DEBUG
         std::unordered_map <std::string, uint64_t>
 #else
@@ -175,6 +175,10 @@ namespace cfs
         /// Snapshot entries are treated as separate owners and are not entered.
         void collect_reachable_unblocked(std::vector<uint8_t> & bits);
 
+        /// Rebuild the derived SnapshotBlock/SnapshotEntryPoint status cache
+        /// from all snapshot reachability bitmaps.
+        void refresh_snapshot_statuses();
+
         /// create an inode under current dentry
         /// @param name Inode dentry name
         /// @return New inode
@@ -203,6 +207,9 @@ namespace cfs
         /// List all dentries under current Directory
         dentry_pairs_t ls();
 
+        /// Decode and checksum this snapshot root's ownership bitmap footer.
+        [[nodiscard]] std::vector<uint8_t> read_snapshot_bitmap(std::uint64_t bitmap_bytes);
+
         /// unlink one inode
         /// @param name Inode name
         void unlink(const std::string & name);
@@ -216,7 +223,6 @@ namespace cfs
         template < class InodeType >
         InodeType make_inode(const std::string & name)
         {
-            std::lock_guard<std::mutex> lock(operation_mutex_);
             return make_inode_unblocked<InodeType>(name);
         }
 

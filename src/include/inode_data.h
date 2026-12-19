@@ -3,7 +3,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -19,7 +18,6 @@ namespace cfs
     class InodeData : protected InodeLayout
     {
         std::vector < uint8_t > before_;
-        std::mutex mutex_;
 
     protected:
         Volume::BlockLock inode_effective_lock_;
@@ -188,7 +186,6 @@ namespace cfs
         /// @param offset write offset
         /// @return size written
         uint64_t write(const char * data, uint64_t size, uint64_t offset) {
-            std::lock_guard<std::mutex> lock_guard_(mutex_);
             return write_unblocked(data, size, offset);
         }
 

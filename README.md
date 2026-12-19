@@ -11,46 +11,92 @@ Dependencies only point downwards in the list below.
 
 | Layer | Files | Responsibility |
 | --- | --- | --- |
-| On-disk format | `src/include/cfs_format.h` | Superblock, block attributes, journal records, the inode layout view and shared enums. This is the only place that describes bytes on disk. |
+| On-disk format | `src/include/cfs_format.h` | Superblock banks, block attributes, WAL records, snapshot bitmap footer and the inode layout view. This is the only place that describes bytes on disk. |
 | Maintenance | `src/cfs/maintenance.cpp`, `src/include/maintenance.h` | Offline ownership verification/repair and the only supported snapshot-deletion path. |
-| Storage primitives | `src/cfs/bitmap.cpp`, `block_bitmap.cpp`, `block_attribute_table.cpp`, `journal.cpp`, `block_allocator.cpp` | Allocation bits, mirrored copies, block attributes, the transaction journal and block allocation. |
-| Volume | `src/cfs/volume.cpp`, `memory_volume.cpp`, `mmap_volume.cpp`, `format.cpp` | The storage boundary, per-block locks, dirty-block tracking, header runtime state, image creation and superblock diagnostics. |
-| Inode layer | `src/cfs/inode_data.cpp`, `inode.cpp` | Block-tree addressing and data I/O (`InodeData`), then CoW-aware metadata, files and directories (`Inode`, `Directory`). |
-| Filesystem facade | `src/cfs/filesystem.cpp`, `path.cpp` | The POSIX/FUSE-style operations (`do_getattr`, `do_read`, ...), path lookup and namespace manipulation. It has no terminal or readline dependency. |
+| Storage primitives | `src/cfs/bitmap.cpp`, `block_bitmap.cpp`, `block_attribute_table.cpp`, `journal.cpp`, `block_allocator.cpp` | Allocation bits, mirrored copies, block attributes, the redo journal and block allocation. |
+| Volume | `src/cfs/volume.cpp`, `memory_volume.cpp`, `mmap_volume.cpp`, `mapped_file.cpp`, `format.cpp` | The storage boundary, block locks, banked headers, dirty tracking, WAL dispatch, replay and image creation. |
+| Inode layer | `src/cfs/inode_data.cpp`, `inode.cpp` | Block-tree addressing and data I/O (`InodeData`), then CoW-aware metadata, files, directories and snapshots. |
+| Filesystem facade | `src/cfs/filesystem.cpp`, `path.cpp` | POSIX/FUSE-style operations, the stable root gate and per-operation WAL commits. It has no terminal or readline dependency. |
 | CLI layer | `src/cfs/command_template.cpp`, `line_editor.cpp`, `shell.cpp` | Command metadata, readline editing and the interactive/debug `Shell`. Built as a separate target and linked only when requested. |
 | Support | `src/misc/*`, `src/backtracer/error.cpp` | Logging, colours, argument parsing, subprocess helper and error formatting. |
 
 Main type names: `Volume`, `VolumeStorage`, `MemoryVolume`, `MmapVolume`, `Journal`,
-`JournalTransaction`, `Bitmap`, `MirroredBlockBitmap`, `BlockAttributeTable`,
-`BlockAllocator`, `InodeData`, `Inode`, `Directory`, `FileSystem`, `SnapshotMaintenance` and `Shell`.
+`Bitmap`, `MirroredBlockBitmap`, `BlockAttributeTable`, `BlockAllocator`,
+`InodeData`, `Inode`, `Directory`, `FileSystem`, `SnapshotMaintenance` and `Shell`.
 
 CoW is mandatory: there is no no-CoW mount flag or bypass. The 4-byte block
-attribute stores status, type, the old CoW type, an allocator age and a 22-bit
-block checksum; the former per-block reference-count field no longer exists.
+attribute stores status, type, an allocator age, two reserved bits and a 22-bit
+block checksum. The old per-block reference count and old CoW backup type are
+gone. Blocks are never reclaimed at runtime from an ownership hint; only offline
+maintenance releases blocks that no active root or snapshot bitmap reaches.
+
+### Superblock banks
 
 Each superblock record is self-contained, carries a generation and a CRC64
-checksum, and is stored in four copies at the beginning and four copies at the
-end of the volume. A mount accepts a copy only when at least five of the eight
-copies agree and validates its checksum. A torn 4/4 image is rejected rather than guessed at.
+over the complete 512-byte record. Eight copies are split into two banks: bank 0
+occupies head blocks 0-1 and tail blocks N-4..N-3; bank 1 occupies head blocks
+2-3 and tail blocks N-2..N-1. An update writes only the bank that is not current
+and publishes a new generation. Mount picks the highest-generation valid copy,
+repairs corrupt copies inside that winning bank, and falls back to the other
+bank if the newest bank was torn. A matching generation is never guessed.
 
-Snapshot ownership is recorded by an exact reachability bitmap in each
-snapshot entry, not by per-block reference counts. Snapshot deletion is an
-offline maintenance operation only: normal `FileSystem`, the shell and the FUSE
-snapshot ioctl cannot delete snapshots. Maintenance computes the union of the
-active tree and all remaining snapshot bitmaps; a block is reclaimable only
-when the deleted snapshot was its sole owner.
+`RuntimeInfo` is intentionally small: `last_allocated_block` (a scan hint) and
+`root_inode_pointer`. The old mount/check timestamps, clean flag and cached
+non-CoW block counter were removed; statfs counts live logical blocks from the
+attribute table.
 
-`Volume` is the storage boundary. It owns a `VolumeStorage` (size, writable
-bytes and a byte-range `sync`) and exposes the same CFS operations to the
-higher layers regardless of where those bytes live. `MemoryVolume` backs the
-volume with one memory image, while `MmapVolume` owns an mmap of a block file
-and performs page-aligned `msync` for the requested range. `FileSystem` owns a
-`std::unique_ptr<Volume>`; it never opens files or maps memory itself.
+### Snapshots and metadata
 
-Writes acquire a mutable block view, which marks the block dirty. `Volume::sync()`
-hands only the dirty blocks to its `VolumeStorage`, one byte range per block;
-it never asks the backend to sync the whole volume. The memory backend's sync
-is a no-op.
+Snapshot ownership is recorded by an exact reachability bitmap owned by each
+snapshot. The bitmap is ordinary inode data stored after the snapshot root's
+compressed dentry payload, followed by a checksummed `SnapshotBitmapFooter` that
+locates it. It includes the blocks that store the snapshot's own data and bitmap.
+Snapshot deletion is an offline maintenance operation only: normal `FileSystem`,
+the shell and the FUSE snapshot ioctl cannot delete snapshots. Maintenance
+computes the union of the active tree and all remaining snapshot bitmaps; a block
+is reclaimable only when the deleted snapshot was its sole owner. Root/metadata
+inodes no longer embed the allocation bitmap or the attribute map; the derived
+`block_status` snapshot flags are rebuilt from the bitmaps after create, rollback
+and delete.
+
+### Write-ahead journal
+
+The journal region has one header/commit block followed by a contiguous redo
+payload. A transaction records the block index and a complete block-sized
+post-image of every dirty home block (the tests use 512-byte blocks; the same
+code handles larger block sizes). Its header
+contains a sequence id, counts, a payload CRC64 and a header checksum. The state
+is either clean or committed; a valid committed header is the commit marker.
+
+Commit ordering is: write all payload blocks; barrier; write the commit-marker
+header; barrier; checkpoint every home block; barrier; write a clean header;
+barrier. A crash before the marker leaves the old home image; a crash after it is
+recovered by replaying every image, which is idempotent, and then clearing the
+marker. Mount runs replay in the `Volume` constructor before exposing the volume.
+A corrupt committed record throws `journal_corrupt_and_unable_to_recover`. A
+single transaction must fit the journal; the formatter reserves 20% of the body
+so normal operations fit, and an oversized dirty set is rejected with
+`journal_capacity_exceeded` rather than partially persisted. Each successful
+mutating `FileSystem` operation commits at return.
+
+`MmapVolume` maps a private, writable staging view; nothing reaches the file
+until `VolumeStorage::sync(offset, length)` uses `pwrite`, and `barrier()` uses
+`fsync`. Thus the kernel cannot write back a home block before the WAL marker
+does. `MemoryVolume` keeps the same interface with an in-memory byte vector and
+a no-op sync/barrier. The formatter writes raw ranges explicitly before a Volume
+exists.
+
+### Locking and FUSE threads
+
+Public `FileSystem` operations take a stable root gate (a reserved BlockLockTable
+slot after the real block range) before reading the superblock's root pointer.
+The root inode block changes on every root CoW, so the previous per-root-wrapper
+lock was not a stable outer lock; per-object `Inode`, `InodeData`, allocator,
+journal, header and bitmap mutexes were redundant and have been removed.
+`Volume::BlockLockTable` keeps its mutex/condition variable because the inode
+block locks, the root gate and the attribute logical locks use it. FUSE is not
+run with `-s`; libfuse dispatches worker threads (and parallel dirops are
+enabled), and the root gate plus inode locks serialise filesystem work.
 
 ### Targets
 
@@ -81,17 +127,20 @@ cmake --build build-tests
 ctest --test-dir build-tests --output-on-failure
 ```
 
-Tests are self-contained (no external test framework). `cfs_core_tests` covers
-bitmaps, block attributes, the journal, the allocator, formatting and volume
-locks; `cfs_volume_tests` covers memory and mmap Volume construction, dirty
-block tracking, retrying a failed block sync, and persisting a file system
-through a storage that only commits the ranges passed to `sync`; `cfs_inode_tests` covers inode data I/O, resize and multi-level trees;
-`cfs_filesystem_tests` exercises the public filesystem API; `cfs_snapshot_tests`
-runs multiple snapshots, rollback, offline deletion and repair on an 8 MiB
-contiguous memory volume; `cfs_command_tests` validates command-template parsing. Every test creates its
-own temporary volume image so tests can run in any order or in parallel.
-A single suite can be filtered by substring, e.g.
-`./build-tests/src/tests/cfs_core_tests journal`.
+Tests are self-contained (no external test framework). The seven suites cover:
+`cfs_volume_tests` (memory/mmap storage, block-scoped sync, failed-sync retry and
+persistence through a recording storage); `cfs_snapshot_tests` (multiple
+generations, rollback, offline deletion, ownership/status repair on an 8 MiB
+contiguous memory volume); `cfs_wal_tests` (WAL ordering, a crash injected before
+and after every durability boundary, header/payload corruption, idempotent mount
+replay, capacity rejection and a filesystem-level interrupted checkpoint);
+`cfs_core_tests` (bitmaps, block attributes, allocator, block locks, formatting,
+banked header ping-pong and fallback); `cfs_inode_tests` (inode data I/O, resize
+and multi-level trees); `cfs_filesystem_tests` (public API, snapshots, reopen and
+concurrent operations serialised by the root gate); `cfs_command_tests` (command
+template parsing). Every test creates its own temporary image so tests can run in
+any order or in parallel. A single suite can be filtered by substring, e.g.
+`./build-tests/src/tests/cfs_wal_tests wal_`.
 
 ## Utilities
 
@@ -103,7 +152,8 @@ A single suite can be filtered by substring, e.g.
 - `fsck.cfs -p <image> --delete-snapshot <name>` — offline snapshot deletion.
 
 Snapshot deletion is intentionally unavailable while a filesystem is mounted.
-The journal is currently still an action log; a write-ahead crash-recovery
-implementation remains future work.
+Disk format version 3 is not compatible with images written by the earlier
+experimental layouts; there is no migration tool. `debug cat journal` prints the
+current WAL sequence and state rather than an action history.
 
 CFS is licensed under GPLv3.

@@ -1,0 +1,325 @@
+#include "test_framework.h"
+#include "test_fixtures.h"
+
+#include <cerrno>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "filesystem.h"
+#include "journal.h"
+#include "memory_volume.h"
+#include "volume.h"
+
+using namespace cfs;
+
+namespace
+{
+    std::vector<char> read_image(const std::string & path)
+    {
+        std::ifstream stream(path, std::ios::binary | std::ios::ate);
+        if (!stream) throw std::runtime_error("cannot open volume image");
+        const std::streamsize size = stream.tellg();
+        stream.seekg(0);
+        std::vector<char> bytes(static_cast<std::size_t>(size));
+        if (!stream.read(bytes.data(), size)) throw std::runtime_error("cannot read volume image");
+        return bytes;
+    }
+
+    struct CrashDisk
+    {
+        std::vector<char> working;
+        std::vector<char> persisted;
+        std::size_t sync_calls = 0;
+        std::size_t fail_at = 0;
+        bool persist_before_failure = false;
+        bool dead = false;
+        bool fail_on_home = false;
+        std::uint64_t journal_start_byte = 0;
+        std::uint64_t journal_end_byte = 0;
+    };
+
+    /// A storage whose volatile working image only reaches persisted on sync().
+    /// Injecting a failure before or after the copy models a power cut at each
+    /// durability boundary in the WAL protocol.
+    class CrashStorage final : public VolumeStorage
+    {
+        CrashDisk & disk_;
+
+    public:
+        explicit CrashStorage(CrashDisk & disk): disk_(disk) { }
+
+        [[nodiscard]] std::uint64_t size() const noexcept override { return disk_.working.size(); }
+        [[nodiscard]] char * data() noexcept override { return disk_.working.data(); }
+
+        void sync(const std::uint64_t offset, const std::uint64_t length) override
+        {
+            if (disk_.dead) throw std::runtime_error("storage is dead");
+            if (offset > size() || length > size() - offset) throw std::runtime_error("sync out of range");
+            ++disk_.sync_calls;
+            const bool home_write = offset < disk_.journal_start_byte || offset >= disk_.journal_end_byte;
+            if ((disk_.fail_at != 0 && disk_.sync_calls == disk_.fail_at)
+                || (disk_.fail_on_home && home_write)) {
+                if (disk_.persist_before_failure) {
+                    std::memcpy(disk_.persisted.data() + offset, disk_.working.data() + offset, length);
+                }
+                disk_.dead = true;
+                throw std::runtime_error("injected power loss");
+            }
+            std::memcpy(disk_.persisted.data() + offset, disk_.working.data() + offset, length);
+        }
+    };
+
+    void write_block(Volume & volume, const uint64_t block, const std::string & text)
+    {
+        auto lock = volume.lock(block);
+        std::memset(lock.mutable_data(), 0, lock.size());
+        std::memcpy(lock.mutable_data(), text.data(), text.size());
+    }
+
+    std::string read_block(Volume & volume, const uint64_t block)
+    {
+        const auto lock = volume.lock(block);
+        std::size_t length = 0;
+        while (length < lock.size() && lock.data()[length] != 0) ++length;
+        return std::string(lock.data(), length);
+    }
+
+    std::vector<char> baseline_with_one_commit(CrashDisk & disk)
+    {
+        cfs::Volume volume(std::make_unique<CrashStorage>(disk));
+        cfs::Journal journal(&volume);
+        const auto before = journal.status().sequence;
+        CFS_CHECK(journal.status().valid);
+        const auto & info = volume.static_info_;
+        const auto a = info.data_table_start + 11;
+        const auto b = info.data_table_start + 12;
+        write_block(volume, a, "baseline-a");
+        write_block(volume, b, "baseline-b");
+        volume.sync();
+        CFS_CHECK(journal.status().valid);
+        CFS_CHECK(!journal.status().committed);
+        CFS_CHECK_EQ(journal.status().sequence, before + 1);
+        return disk.persisted;
+    }
+}
+
+CFS_TEST(wal_commit_orders_payload_header_and_home_and_clears_checkpoint)
+{
+    cfs::test::TempVolume seed(1024 * 1024);
+    const auto image = read_image(seed.path());
+    CrashDisk disk{ image, image };
+    {
+        cfs::Volume volume(std::make_unique<CrashStorage>(disk));
+        cfs::Journal journal(&volume);
+        CFS_CHECK_EQ(journal.commit(), uint64_t(0)); // nothing dirty: no transaction id
+        CFS_CHECK(disk.sync_calls == 0);
+
+        const auto before = journal.status().sequence;
+        const auto & info = volume.static_info_;
+        write_block(volume, info.data_table_start + 11, "baseline-a");
+        volume.sync();
+        CFS_CHECK_EQ(journal.status().sequence, before + 1);
+        CFS_CHECK(!journal.status().committed);
+        CFS_CHECK_EQ(disk.sync_calls, 5); // 2 payload + commit + 1 home + clear
+    }
+}
+
+CFS_TEST(wal_recovers_every_durability_boundary)
+{
+    cfs::test::TempVolume seed(1024 * 1024);
+    const auto image = read_image(seed.path());
+    CrashDisk baseline_disk{ image, image };
+    const auto baseline = baseline_with_one_commit(baseline_disk);
+    const auto block_size = std::uint64_t(512);
+    const auto * baseline_volume = reinterpret_cast<const Superblock *>(baseline.data());
+    const auto & info = baseline_volume->static_info;
+    const auto a = info.data_table_start + 11;
+    const auto b = info.data_table_start + 12;
+
+    const std::size_t dirty_count = 2;
+    const std::size_t payload_bytes = dirty_count * (block_size + sizeof(uint64_t));
+    const std::size_t payload_blocks = (payload_bytes + block_size - 1) / block_size;
+    const std::size_t commit_call = payload_blocks + 1;
+    const std::size_t clear_call = commit_call + dirty_count + 1;
+
+    for (std::size_t fail_at = 1; fail_at <= clear_call; ++fail_at) {
+        for (const bool persist_before : { false, true }) {
+            CrashDisk crash{ baseline, baseline };
+            {
+                cfs::Volume volume(std::make_unique<CrashStorage>(crash));
+                cfs::Journal journal(&volume);
+                write_block(volume, a, "new-a");
+                write_block(volume, b, "new-b");
+                crash.fail_at = fail_at;
+                crash.persist_before_failure = persist_before;
+                bool threw = false;
+                try { volume.sync(); } catch (const std::runtime_error &) { threw = true; }
+                CFS_CHECK(threw);
+                CFS_CHECK(crash.dead);
+                // After failure the in-memory volume is fenced; remount is required.
+                bool fenced = false;
+                try { volume.sync(); } catch (const std::runtime_error &) { fenced = true; }
+                CFS_CHECK(fenced);
+            }
+
+            // The next mount replays a committed record or leaves the old home
+            // blocks alone if the commit marker never reached durable storage.
+            const bool committed = fail_at > commit_call
+                || (fail_at == commit_call && persist_before);
+            const std::string expected_a = committed ? "new-a" : "baseline-a";
+            const std::string expected_b = committed ? "new-b" : "baseline-b";
+            cfs::MemoryVolume recovered(crash.persisted);
+            CFS_CHECK_EQ(read_block(recovered, a), expected_a);
+            CFS_CHECK_EQ(read_block(recovered, b), expected_b);
+        }
+    }
+}
+
+CFS_TEST(wal_mount_replay_applies_committed_record_and_is_idempotent)
+{
+    cfs::test::TempVolume seed(1024 * 1024);
+    const auto image = read_image(seed.path());
+    CrashDisk disk{ image, image };
+    const auto baseline = baseline_with_one_commit(disk);
+    const auto block_size = std::uint64_t(512);
+    const auto * header = reinterpret_cast<const Superblock *>(baseline.data());
+    const auto & info = header->static_info;
+    const auto a = info.data_table_start + 11;
+
+    // Stop after the commit marker is durable but before any home image is written.
+    CrashDisk crash{ baseline, baseline };
+    const std::size_t payload_blocks = (625 + block_size - 1) / block_size; // one index + 512-byte image
+    {
+        cfs::Volume volume(std::make_unique<CrashStorage>(crash));
+        cfs::Journal journal(&volume);
+        write_block(volume, a, "replayed");
+        crash.fail_at = payload_blocks + 1; // the commit-marker sync persists then fails
+        crash.persist_before_failure = true;
+        bool threw = false;
+        try { volume.sync(); } catch (const std::runtime_error &) { threw = true; }
+        CFS_CHECK(threw);
+    }
+    JournalSuperblock on_disk{};
+    std::memcpy(&on_disk, crash.persisted.data() + info.journal_start * block_size, sizeof(on_disk));
+    CFS_CHECK_EQ(on_disk.magic, cfs_journal_magic);
+    CFS_CHECK_EQ(on_disk.state, uint32_t(JournalCommitted));
+    CFS_CHECK_EQ(on_disk.header_checksum, [&] {
+        JournalSuperblock copy = on_disk;
+        copy.header_checksum = 0;
+        return cfs::utils::arithmetic::hash64(reinterpret_cast<const uint8_t *>(&copy), sizeof(copy));
+    }());
+
+    // First mount replays and checkpoints. A second mount must see the same
+    // result without replaying again.
+    CrashDisk verify{ crash.persisted, crash.persisted };
+    {
+        cfs::Volume recovered(std::make_unique<CrashStorage>(verify));
+        CFS_CHECK_EQ(read_block(recovered, a), std::string("replayed"));
+        CFS_CHECK(verify.sync_calls > 0); // replay persisted images and the clean marker
+        JournalSuperblock clean{};
+        std::memcpy(&clean, verify.persisted.data() + info.journal_start * block_size, sizeof(clean));
+        CFS_CHECK_EQ(clean.state, uint32_t(JournalClean));
+        CFS_CHECK_EQ(clean.sequence, on_disk.sequence);
+    }
+    CrashDisk again{ verify.persisted, verify.persisted };
+    {
+        cfs::Volume recovered(std::make_unique<CrashStorage>(again));
+        CFS_CHECK_EQ(read_block(recovered, a), std::string("replayed"));
+        CFS_CHECK_EQ(again.sync_calls, std::size_t(0)); // clean marker: no replay
+    }
+}
+
+CFS_TEST(wal_rejects_corrupt_committed_record)
+{
+    cfs::test::TempVolume seed(1024 * 1024);
+    const auto image = read_image(seed.path());
+    CrashDisk baseline_disk{ image, image };
+    const auto baseline = baseline_with_one_commit(baseline_disk);
+    const auto block_size = std::uint64_t(512);
+    const auto * base_header = reinterpret_cast<const Superblock *>(baseline.data());
+    const auto & info = base_header->static_info;
+    const auto a = info.data_table_start + 11;
+
+    CrashDisk crash{ baseline, baseline };
+    const std::size_t payload_blocks = (625 + block_size - 1) / block_size;
+    {
+        cfs::Volume volume(std::make_unique<CrashStorage>(crash));
+        cfs::Journal journal(&volume);
+        write_block(volume, a, "corrupt-me");
+        crash.fail_at = payload_blocks + 1;
+        crash.persist_before_failure = true;
+        try { volume.sync(); } catch (const std::runtime_error &) { }
+    }
+    auto corrupted = crash.persisted;
+    corrupted[(info.journal_start + 1) * block_size + 3] ^= 0x5a;
+    CFS_CHECK_THROWS(cfs::MemoryVolume(corrupted),
+                     cfs::error::journal_corrupt_and_unable_to_recover);
+}
+
+CFS_TEST(wal_refuses_a_transaction_larger_than_its_redo_region)
+{
+    cfs::test::TempVolume seed(1024 * 1024);
+    const auto image = read_image(seed.path());
+    CrashDisk disk{ image, image };
+    {
+        cfs::Volume volume(std::make_unique<CrashStorage>(disk));
+        cfs::Journal journal(&volume);
+        const auto & info = volume.static_info_;
+        const uint64_t block_size = info.block_size;
+        const uint64_t journal_blocks = info.journal_end - info.journal_start;
+        const uint64_t capacity = (journal_blocks - 1) * block_size / (block_size + sizeof(uint64_t));
+        CFS_CHECK(capacity > 0);
+        const uint64_t data_blocks = info.data_table_end - info.data_table_start;
+        CFS_CHECK(capacity + 1 <= data_blocks);
+        for (uint64_t i = 0; i <= capacity; ++i) {
+            volume.mark_dirty(info.data_table_start + i);
+        }
+        bool threw = false;
+        try { volume.sync(); } catch (const cfs::error::journal_capacity_exceeded &) { threw = true; }
+        CFS_CHECK(threw);
+        CFS_CHECK_EQ(disk.sync_calls, std::size_t(0));
+        CFS_CHECK(journal.status().valid == false || journal.status().committed == false);
+    }
+    CFS_CHECK(disk.persisted == image);
+}
+
+CFS_TEST(wal_replays_a_committed_filesystem_write_after_interrupted_checkpoint)
+{
+    cfs::test::TempVolume seed(8ull * 1024 * 1024);
+    const auto image = read_image(seed.path());
+    const auto * base = reinterpret_cast<const Superblock *>(image.data());
+    const auto block_size = base->static_info.block_size;
+    CrashDisk disk{ image, image };
+    disk.journal_start_byte = base->static_info.journal_start * block_size;
+    disk.journal_end_byte = base->static_info.journal_end * block_size;
+
+    {
+        cfs::FileSystem fs(std::make_unique<cfs::Volume>(std::make_unique<CrashStorage>(disk)));
+        CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+        CFS_CHECK_EQ(fs.do_write("/file", "before", 6, 0), 6);
+
+        // The write redo record reaches disk, but power fails at the first
+        // home-block checkpoint. The mounted instance must be fenced.
+        disk.fail_on_home = true;
+        disk.persist_before_failure = false;
+        CFS_CHECK_EQ(fs.do_write("/file", "after!!", 7, 0), -EIO);
+        CFS_CHECK(disk.dead);
+    }
+
+    // Mounting the durable image replays the committed redo and exposes the
+    // complete file data, not a half-checkpointed tree.
+    cfs::FileSystem recovered(std::make_unique<cfs::MemoryVolume>(std::move(disk.persisted)));
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(recovered.do_getattr("/file", &metadata), 0);
+    CFS_CHECK_EQ(metadata.st_size, off_t(7));
+    char buffer[8]{};
+    CFS_CHECK_EQ(recovered.do_read("/file", buffer, 7, 0), 7);
+    CFS_CHECK_EQ(std::string(buffer, 7), std::string("after!!"));
+}
+
+CFS_TEST_MAIN()

@@ -34,10 +34,12 @@ namespace cfs
     constexpr auto cfs_implementation_version = CFS_IMPLEMENT_VERSION;
     constexpr auto cfs_standard_version = CFS_STANDARD_VERSION;
 
-    /// Each volume has several independent copies of this 512-byte record:
-    /// four at the front and four at the back.  The checksum covers the whole
-    /// record with the checksum field itself zeroed; generation increases on
-    /// every committed header update.
+    /// Each volume has eight independent copies of this 512-byte record,
+    /// split into two banks.  A bank owns two copies at the front and two at
+    /// the back; updates only touch the bank that is not current, so a crash
+    /// can leave a partial new bank but never damages the last durable one.
+    /// The checksum covers the whole record with the checksum field zeroed;
+    /// generation increases on every committed header update.
     struct Superblock
     {
         uint64_t magic;
@@ -64,25 +66,32 @@ namespace cfs
         StaticInfo static_info;
 
         struct RuntimeInfo {
-            uint64_t mount_timestamp;
-            uint64_t last_check_timestamp;
-            struct {
-                uint64_t clean:1;
-                uint64_t _reserved:63;
-            } flags;
             uint64_t last_allocated_block;
-            uint64_t allocated_non_cow_blocks;
             uint64_t root_inode_pointer;
         };
         RuntimeInfo runtime_info;
 
-        uint64_t _reserved[34];
+        uint64_t _reserved[38];
     };
     static_assert(sizeof(Superblock) == cfs_header_size, "Faulty header size");
     constexpr uint64_t cfs_minimum_size = 1024 * 1024 * 1;
-    constexpr uint32_t cfs_disk_format_version = 2;
+    constexpr uint32_t cfs_disk_format_version = 3;
     constexpr uint64_t cfs_header_copies_per_side = 4;
     constexpr uint64_t cfs_header_copies = cfs_header_copies_per_side * 2;
+    constexpr uint64_t cfs_header_banks = 2;
+    constexpr uint64_t cfs_header_copies_per_bank = cfs_header_copies / cfs_header_banks;
+    constexpr uint64_t cfs_header_copies_per_bank_per_side = cfs_header_copies_per_bank / 2;
+
+    /// Block holding copy @p slot (0..copies_per_bank-1) of @p bank.
+    [[nodiscard]] constexpr uint64_t header_copy_block(
+        const uint64_t bank, const uint64_t slot, const uint64_t blocks) noexcept
+    {
+        return slot < cfs_header_copies_per_bank_per_side
+            ? bank * cfs_header_copies_per_bank_per_side + slot
+            : blocks - cfs_header_copies_per_side
+                + bank * cfs_header_copies_per_bank_per_side
+                + (slot - cfs_header_copies_per_bank_per_side);
+    }
 
     /// Compute/seal the checksum of one superblock copy.
     [[nodiscard]] uint64_t superblock_checksum(const Superblock & superblock) noexcept;
@@ -106,71 +115,43 @@ namespace cfs
     struct BlockAttribute {
         uint32_t block_status:2;    // => BlockStatus
         uint32_t block_type:2;      // => BlockType
-        uint32_t block_type_cow:2;
+        uint32_t _reserved:2;
         uint32_t allocation_oom_scan_per_refresh_count:4;
         uint32_t block_checksum:22;
     };
     static_assert(sizeof(BlockAttribute) == cfs_block_attribute_size, "Faulty attribute size");
 
-    constexpr uint64_t cfs_journal_action_size = 64;
-    struct JournalRecord
-    {
-        uint64_t cfs_magic;
-        uint64_t action_param_crc64;
-        union
-        {
-            struct action_plain_t
-            {
-                uint64_t action;
-                uint64_t action_param0;
-                uint64_t action_param1;
-                uint64_t action_param2;
-                uint64_t action_param3;
-                uint64_t action_param4;
-            } action_plain;
-        } action_data;
+    /// Write-ahead log superblock, stored at the first block of the journal.
+    /// Payload lives in every following journal block: a dense array of
+    /// uint64_t block indexes followed by the same number of complete block
+    /// images.  A header with state == JournalCommitted is the commit marker.
+    constexpr uint64_t cfs_journal_magic = 0x43465357414C4A31ULL; // CFSWALJ1
+    constexpr uint32_t cfs_journal_format_version = 1;
+    enum JournalState : uint32_t {
+        JournalClean = 0,
+        JournalCommitted = 1,
     };
-    static_assert(sizeof(JournalRecord) == cfs_journal_action_size, "Faulty journal action size");
-
-    constexpr uint64_t cfs_journal_header_size = 32;
-    struct JournalHeader {
-        uint64_t head;
-        uint64_t tail;
-        uint64_t size;
-        uint64_t reserved;
+    struct JournalSuperblock {
+        uint64_t magic;
+        uint32_t version;
+        uint32_t header_size;
+        uint64_t sequence;
+        uint64_t block_count;
+        uint64_t payload_bytes;
+        uint64_t payload_checksum;
+        uint32_t state;
+        uint32_t _reserved;
+        uint64_t header_checksum;
     };
-    static_assert(sizeof(JournalHeader) == cfs_journal_header_size, "Faulty journal header size");
+    static_assert(sizeof(JournalSuperblock) <= cfs_header_size);
 
-#   define _CFS_str(x) #x
-#   define CFS_str(x) _CFS_str(x)
-#   define FilesystemActionType_Def(name, val) \
-    enum FilesystemActionType_##name : uint64_t { name = val }; \
-    constexpr const char * name##_c_str = CFS_str(name);
+    constexpr uint64_t cfs_snapshot_bitmap_magic = 0x434653424D415031ULL; // CFSBMAP1
+    struct SnapshotBitmapFooter {
+        uint64_t magic;
+        uint64_t bitmap_bytes;
+        uint64_t bitmap_checksum;
+    };
 
-    FilesystemActionType_Def(CorruptionDetected, 0x2000); // [Corruption Type]
-    FilesystemActionType_Def(BitmapMirrorInconsistent, 0x2001);
-    FilesystemActionType_Def(FilesystemBlockExhausted, 0x2002);
-
-    FilesystemActionType_Def(AttemptedFixFinishedAndAssumedFine, 0x2020); // [Corruption Type]
-
-    FilesystemActionType_Def(GlobalTransaction, 0x3000) // [Transaction Type], [PARAM...]
-
-#   define GlobalTransaction_Def(x, val) \
-    FilesystemActionType_Def(x, val); \
-    FilesystemActionType_Def(x##_Completed, val + 1); \
-    FilesystemActionType_Def(x##_Failed, val + 2);
-
-    GlobalTransaction_Def(FilesystemBitmapModification,         0x2010);    // [FROM] [TO] [LOCATION]
-    GlobalTransaction_Def(GlobalTransaction_AllocateBlock,      0x3001)
-    GlobalTransaction_Def(GlobalTransaction_DeallocateBlock,    0x3004)     // [Where]
-    GlobalTransaction_Def(GlobalTransaction_CreateRedundancy,   0x3007)     // [Which] [Where]
-
-    // major change, which are write inode, inode metadata modification, or snapshot creation/revert/deletion
-    GlobalTransaction_Def(GlobalTransaction_Major_WriteInode,         0x300A)     // [Which inode] [Offset] [Size]
-    GlobalTransaction_Def(GlobalTransaction_Major_InodeMetadataModification, 0x300D)     // [Which inode] [CoW Pointer]
-    GlobalTransaction_Def(GlobalTransaction_Major_SnapshotCreation,   0x3010)
-    GlobalTransaction_Def(GlobalTransaction_Major_SnapshotRevert,     0x3013)     // [Version Entry Point]
-    GlobalTransaction_Def(GlobalTransaction_Major_SnapshotDeletion,   0x3016)     // [Version Entry Point]
     /// Non-owning view over the on-disk inode layout: metadata followed by level-1 indexes.
     class InodeLayout {
     public:

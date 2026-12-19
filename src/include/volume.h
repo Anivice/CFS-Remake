@@ -1,13 +1,11 @@
 #ifndef CFS_VOLUME_H
 #define CFS_VOLUME_H
 
-#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <set>
-#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -26,12 +24,7 @@ make_simple_error_class(invalid_argument)
 namespace cfs
 {
     class LastAllocatedBlockField {};
-    class AllocatedNonCowBlocksField {};
     class RootInodePointerField {};
-    class MountTimestampField {};
-    class LastCheckTimestampField {};
-    class RuntimeFlagsField {};
-    class MirroredBlockBitmap;
     class Journal;
 
     class Volume
@@ -47,28 +40,21 @@ namespace cfs
                 std::vector <uint8_t> data;
 
             public:
-                /// init bitmap
-                /// @param size bitmap size
-                /// @throws cfs::error::assertion_failed (thrown by init())
                 void create(uint64_t size);
             } bitmap;
 
         public:
-            /// init bitmap
-            /// @throws cfs::error::assertion_failed (thrown by bitmap::init())
             void init() { bitmap.create(blocks_); }
 
         private:
+            // These two are the actual inode/root lock implementation.  They
+            // remain thread safe even though the filesystem operations around
+            // them are serialised by holding inode block locks.
             std::mutex bitmap_mtx_;
             std::condition_variable cv;
 
         public:
-            /// lock by index
-            /// @param index Block ID index
             void lock(uint64_t index);
-
-            /// unlock by index
-            /// @param index Block ID index
             void unlock(uint64_t index);
 
             NO_COPY_OBJ(BlockLockTable);
@@ -82,19 +68,18 @@ namespace cfs
         std::unique_ptr<VolumeStorage> storage_;
         BlockLockTable bitlocker_;
         std::set<uint64_t> dirty_blocks_;
-        mutable std::mutex dirty_mutex_;
+        Journal * journal_ = nullptr;
+        bool sync_poisoned_ = false;
 
         /// Return the address of one block in the storage mapping.
-        /// The pointer is stable until the storage is destroyed.
         [[nodiscard]] char * block_address(uint64_t index) noexcept;
 
     public:
-        /// Mark one block as modified. The next sync() will pass exactly this
-        /// block's byte range to the storage backend.
+        /// Mark one block as modified. The next sync() checkpoints it through
+        /// the write-ahead log when a Journal is attached.
         void mark_dirty(uint64_t index);
 
-        /// Persist all dirty blocks through the storage backend. Each backend
-        /// sync call receives one block's byte offset and length.
+        /// Commit and checkpoint all dirty blocks.
         void sync();
 
         const Superblock::StaticInfo static_info_;
@@ -105,63 +90,31 @@ namespace cfs
 
         private:
             Volume * parent_ = nullptr;
-            Superblock * fs_head = nullptr;
-            std::mutex mtx_;
+            Superblock logical_{};
+            uint64_t committed_bank_ = 0;
+            uint64_t pending_bank_ = 1;
+            bool dirty_ = false;
 
-            /// get runtime info from the canonical header copy
-            /// @return Runtime info
-            Superblock::RuntimeInfo load();
-
-            /// Set runtime info in all header copies, bump generation and reseal.
-            /// @param info New runtime info
-            void set(const Superblock::RuntimeInfo &info);
+            [[nodiscard]] Superblock::RuntimeInfo load() const { return logical_.runtime_info; }
+            void set(const Superblock::RuntimeInfo & info);
+            void adopt(const Superblock & record, uint64_t bank);
+            void finish_sync() noexcept;
 
         public:
-
-            /// Get static info
-            /// @return Static info
             [[nodiscard]] Superblock::StaticInfo get_static_info() const noexcept { return parent_->static_info_; }
 
-            /// get header info (one entry)
             template < typename Type >
-            requires
-                (std::is_same_v<Type, LastAllocatedBlockField>
-                    || std::is_same_v<Type, AllocatedNonCowBlocksField>
-                    // || std::is_same_v<Type, allocation_bitmap_checksum>
-                    || std::is_same_v<Type, RootInodePointerField>
-                    || std::is_same_v<Type, MountTimestampField>
-                    || std::is_same_v<Type, LastCheckTimestampField>
-                    || std::is_same_v<Type, RuntimeFlagsField>)
+            requires (std::is_same_v<Type, LastAllocatedBlockField>
+                || std::is_same_v<Type, RootInodePointerField>)
             uint64_t get_info();
 
-            /// get header info (full entry)
+            /// Return the logical superblock, including pending runtime updates.
             Superblock get_info();
 
-            /// set header entry
             template < typename Type >
-            requires
-                (std::is_same_v<Type, LastAllocatedBlockField>
-                    || std::is_same_v<Type, AllocatedNonCowBlocksField>
-                    // || std::is_same_v<Type, allocation_bitmap_checksum>
-                    || std::is_same_v<Type, RootInodePointerField>
-                    || std::is_same_v<Type, MountTimestampField>
-                    || std::is_same_v<Type, LastCheckTimestampField>
-                    || std::is_same_v<Type, RuntimeFlagsField>)
+            requires (std::is_same_v<Type, LastAllocatedBlockField>
+                || std::is_same_v<Type, RootInodePointerField>)
             void set_info(uint64_t field);
-
-            template < typename Type >
-            requires
-                (std::is_same_v<Type, LastAllocatedBlockField>
-                    || std::is_same_v<Type, AllocatedNonCowBlocksField>)
-                    // || std::is_same_v<Type, allocation_bitmap_checksum>
-            void inc();
-
-            template < typename Type >
-            requires
-                (std::is_same_v<Type, LastAllocatedBlockField>
-                    || std::is_same_v<Type, AllocatedNonCowBlocksField>)
-                    // || std::is_same_v<Type, allocation_bitmap_checksum>
-            void dec();
 
         private:
             HeaderAccessor() noexcept = default;
@@ -169,17 +122,12 @@ namespace cfs
 
         public:
             friend class Volume;
+            friend class Journal;
         } header;
 
-        /// Validate headers, repair them if possible, and create the block lock table.
-        /// The caller owns the storage object and hands it over to the Volume.
-        /// @param storage Initialized byte storage. Volume does not open files or map memory.
-        /// @throws cfs::error::cannot_even_read_cfs_header_in_that_small_tiny_file Too small
-        /// @throws cfs::error::not_even_a_cfs_filesystem Not CFS
-        /// @throws cfs::error::filesystem_head_corrupt_and_unable_to_recover FS corrupt
         explicit Volume(std::unique_ptr<VolumeStorage> storage);
+        virtual ~Volume() noexcept;
 
-        /// lock guard
         class BlockLock {
         private:
             Volume * owner_;
@@ -188,24 +136,15 @@ namespace cfs
             const uint64_t block_size_;
             mutable bool dirty_ = false;
 
-            /// make lock guard
-            /// @param owner Volume owning the block
-            /// @param data block data
-            /// @param block_address block ID
-            /// @param block_size Block size
-            /// @throws cfs::error::assertion_failed out of bounds
             BlockLock(Volume *owner, char *data, const uint64_t block_address, const uint64_t block_size)
-                :
-                owner_(owner),
-                data_(data),
-                block_address_(block_address),
-                block_size_(block_size) {
+                : owner_(owner), data_(data), block_address_(block_address), block_size_(block_size)
+            {
                 owner_->bitlocker_.lock(block_address_);
             }
 
         public:
-            /// Mark the block dirty before releasing the guard when it was modified.
             ~BlockLock() noexcept {
+                if (owner_ == nullptr) return;
                 try {
                     if (dirty_) owner_->mark_dirty(block_address_);
                 } catch (...) {
@@ -213,155 +152,64 @@ namespace cfs
                 owner_->bitlocker_.unlock(block_address_);
             }
 
-            /// Get the read-only view of the currently locked block.
             [[nodiscard]] const char * data() const noexcept { return data_; }
-
-            /// Get a writable view. The block is marked dirty and will be passed
-            /// to the storage backend by the next Volume::sync().
             [[nodiscard]] char * mutable_data() const noexcept {
                 dirty_ = true;
                 return data_;
             }
-
-            /// Mark this block dirty without taking a writable pointer.
             void mark_dirty() const noexcept { dirty_ = true; }
-
-            /// return accessible size
-            /// @return accessible size
             [[nodiscard]] uint64_t size() const noexcept { return block_size_; }
 
-            NO_COPY_OBJ(BlockLock);
+            BlockLock(const BlockLock &) = delete;
+            BlockLock & operator=(const BlockLock &) = delete;
+            BlockLock(BlockLock && other) noexcept
+                : owner_(other.owner_), data_(other.data_), block_address_(other.block_address_),
+                  block_size_(other.block_size_), dirty_(other.dirty_) {
+                other.owner_ = nullptr;
+                other.dirty_ = false;
+            }
+            BlockLock & operator=(BlockLock &&) = delete;
             friend class Volume;
         };
 
-        /// Lock a certain block
-        /// @param index Block ID to lock
-        /// @return lock_guard
-        /// @throws cfs::error::assertion_failed Invalid arguments
         [[nodiscard]] BlockLock lock(uint64_t index);
 
-        /// Flush dirty blocks and update the clean flag.
-        virtual ~Volume() noexcept;
+        /// Stable outer operation lock. It uses a reserved slot after the
+        /// real block range, so it stays valid while root CoW changes which
+        /// inode block is the active root.
+        [[nodiscard]] BlockLock root_guard();
 
         NO_COPY_OBJ(Volume);
-
-        friend class MirroredBlockBitmap;
         friend class Journal;
+        friend class BlockAttributeTable;
+        friend class MirroredBlockBitmap;
     };
 
     template<typename Type> requires (
         std::is_same_v<Type, cfs::LastAllocatedBlockField> ||
-        std::is_same_v<Type, cfs::AllocatedNonCowBlocksField> ||
-        // std::is_same_v<Type, cfs::allocation_bitmap_checksum> ||
-        std::is_same_v<Type, cfs::RootInodePointerField> ||
-        std::is_same_v<Type, cfs::MountTimestampField> ||
-        std::is_same_v<Type, cfs::LastCheckTimestampField> ||
-        std::is_same_v<Type, cfs::RuntimeFlagsField>)
+        std::is_same_v<Type, cfs::RootInodePointerField>)
     uint64_t Volume::HeaderAccessor::get_info()
     {
-        std::lock_guard lock(mtx_);
         if constexpr (std::is_same_v<Type, cfs::LastAllocatedBlockField>) {
             return load().last_allocated_block;
-        }
-        if constexpr (std::is_same_v<Type, cfs::AllocatedNonCowBlocksField>) {
-            return load().allocated_non_cow_blocks;
-        }
-        // if constexpr (std::is_same_v<Type, cfs::allocation_bitmap_checksum>) {
-            // return load().allocation_bitmap_checksum;
-        // }
-        if constexpr (std::is_same_v<Type, cfs::RootInodePointerField>) {
+        } else {
             return load().root_inode_pointer;
         }
-        if constexpr (std::is_same_v<Type, cfs::MountTimestampField>) {
-            return load().mount_timestamp;
-        }
-        if constexpr (std::is_same_v<Type, cfs::LastCheckTimestampField>) {
-            return load().last_check_timestamp;
-        }  // last time check ran
-        if constexpr (std::is_same_v<Type, cfs::RuntimeFlagsField>) {
-            const auto flags_ = load().flags;
-            return *(uint64_t*)&flags_;
-        }
-
-        return 0;
     }
 
     template<typename Type> requires (
         std::is_same_v<Type, cfs::LastAllocatedBlockField> ||
-        std::is_same_v<Type, cfs::AllocatedNonCowBlocksField> ||
-        // std::is_same_v<Type, cfs::allocation_bitmap_checksum> ||
-        std::is_same_v<Type, cfs::RootInodePointerField> ||
-        std::is_same_v<Type, cfs::MountTimestampField> ||
-        std::is_same_v<Type, cfs::LastCheckTimestampField> ||
-        std::is_same_v<Type, cfs::RuntimeFlagsField>)
+        std::is_same_v<Type, cfs::RootInodePointerField>)
     void Volume::HeaderAccessor::set_info(const uint64_t field)
     {
-        std::lock_guard lock(mtx_);
         auto info = load();
         if constexpr (std::is_same_v<Type, cfs::LastAllocatedBlockField>) {
             info.last_allocated_block = field;
-        }
-        else if constexpr (std::is_same_v<Type, cfs::AllocatedNonCowBlocksField>) {
-            info.allocated_non_cow_blocks = field;
-        }
-        // else if constexpr (std::is_same_v<Type, cfs::allocation_bitmap_checksum>) {
-            // info.allocation_bitmap_checksum = field;
-        // }
-        else if constexpr (std::is_same_v<Type, cfs::RootInodePointerField>) {
+        } else {
             info.root_inode_pointer = field;
-        }
-        else if constexpr (std::is_same_v<Type, cfs::MountTimestampField>) {
-            info.mount_timestamp = field;
-        }
-        else if constexpr (std::is_same_v<Type, cfs::LastCheckTimestampField>) {
-            info.last_check_timestamp = field;
-        }  // last time check ran
-        else if constexpr (std::is_same_v<Type, cfs::RuntimeFlagsField>) {
-            *(uint64_t*)&info.flags = field;
-        }
-
-        set(info);
-    }
-
-    template<typename Type> requires (
-        std::is_same_v<Type, cfs::LastAllocatedBlockField> ||
-        std::is_same_v<Type, cfs::AllocatedNonCowBlocksField>
-        // std::is_same_v<Type, cfs::allocation_bitmap_checksum> ||
-        )
-    void Volume::HeaderAccessor::inc()
-    {
-        std::lock_guard lock(mtx_);
-        auto info = load();
-        if constexpr (std::is_same_v<Type, cfs::LastAllocatedBlockField>) {
-            info.last_allocated_block++;
-        }
-        else if constexpr (std::is_same_v<Type, cfs::AllocatedNonCowBlocksField>) {
-            info.allocated_non_cow_blocks++;
-        }
-        // else if constexpr (std::is_same_v<Type, cfs::allocation_bitmap_checksum>) {
-            // info.allocation_bitmap_checksum ++;
-        // }
-        set(info);
-    }
-
-    template<typename Type> requires (
-        std::is_same_v<Type, cfs::LastAllocatedBlockField> ||
-        std::is_same_v<Type, cfs::AllocatedNonCowBlocksField>)
-    void Volume::HeaderAccessor::dec()
-    {
-        std::lock_guard lock(mtx_);
-        auto info = load();
-        if constexpr (std::is_same_v<Type, cfs::LastAllocatedBlockField>) {
-            if (info.last_allocated_block > 0)
-                info.last_allocated_block--;
-        }
-        else if constexpr (std::is_same_v<Type, cfs::AllocatedNonCowBlocksField>) {
-            if (info.allocated_non_cow_blocks > 0)
-                info.allocated_non_cow_blocks--;
         }
         set(info);
     }
 }
-
 
 #endif // CFS_VOLUME_H

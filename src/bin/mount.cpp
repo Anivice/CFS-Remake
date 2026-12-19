@@ -218,8 +218,11 @@ void *fuse_do_init(fuse_conn_info *conn, fuse_config *)
 {
     set_thread_name("fuse_do_init");
     fuse_set_feature_flag(conn, FUSE_CAP_IOCTL_DIR);
+    // The filesystem serialises complete operations with a stable root block
+    // lock and separate inode block locks. Let libfuse dispatch concurrently;
+    // do not pass -s and let the kernel parallelise directory requests too.
+    fuse_set_feature_flag(conn, FUSE_CAP_PARALLEL_DIROPS);
     // fuse_set_feature_flag(conn, FUSE_CAP_ASYNC_READ);
-    // fuse_set_feature_flag(conn, FUSE_CAP_PARALLEL_DIROPS);
     // fuse_set_feature_flag(conn, FUSE_CAP_SPLICE_READ);
     // fuse_set_feature_flag(conn, FUSE_CAP_SPLICE_WRITE);
     // fuse_set_feature_flag(conn, FUSE_CAP_SPLICE_MOVE);
@@ -332,8 +335,8 @@ int mount_main(int argc, char **argv)
         std::unique_ptr<char*[]> fuse_argv;
         std::vector<std::string> fuse_args = utils::splitString(arg_val, ' ');
         if constexpr (DEBUG) {
-            // fuse_args.emplace_back("-s");
-            // fuse_args.emplace_back("-d");
+            // Deliberately no "-s": operation serialisation lives in the
+            // filesystem root gate, not in a single-threaded FUSE loop.
             fuse_args.emplace_back("-f");
         }
 

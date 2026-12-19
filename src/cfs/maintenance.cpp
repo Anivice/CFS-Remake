@@ -33,9 +33,9 @@ namespace cfs
         analysis.snapshot_roots.assign(map_size, 0);
 
         auto root = fs_.make_root_inode();
-        root.collect_reachable_unblocked(analysis.active);
+        root->collect_reachable_unblocked(analysis.active);
 
-        const auto entries = root.ls();
+        const auto entries = root->ls();
         for (const auto & [name, pointer] : entries) {
             (void)name;
             if (fs_.block_attribute_.get<BlockStatusField>(pointer) != BlockStatus::SnapshotEntryPoint) {
@@ -52,10 +52,8 @@ namespace cfs
                 &fs_.block_manager_,
                 &fs_.journaling_,
                 &fs_.block_attribute_,
-                &root);
-            const std::uint64_t bitmap_start = snapshot.dentry_start_ - map_bytes;
-            std::vector<std::uint8_t> bitmap(map_bytes, 0);
-            snapshot.referenced_inode_->read(reinterpret_cast<char *>(bitmap.data()), map_bytes, bitmap_start);
+                root.get());
+            const auto bitmap = snapshot.read_snapshot_bitmap(map_bytes);
             for (std::uint64_t i = 0; i < map_bytes; ++i) {
                 analysis.snapshot_union[i] |= bitmap[i];
             }
@@ -122,18 +120,14 @@ namespace cfs
             }
         }
 
-        std::uint64_t non_cow_blocks = 0;
         for (std::uint64_t i = 0; i < map_size; ++i) {
-            const auto attr = fs_.block_attribute_.get(i);
             if (fs_.block_manager_.is_allocated(i)) {
                 report.allocated_blocks += 1;
-                if (attr.block_type != BlockType::CowRedundancy) ++non_cow_blocks;
             }
             if (get_bit(analysis.active, i) || get_bit(analysis.snapshot_union, i)) {
                 ++report.reachable_blocks;
             }
         }
-        fs_.cfs_basic_filesystem_->header.set_info<AllocatedNonCowBlocksField>(non_cow_blocks);
         fs_.cfs_basic_filesystem_->sync();
         return report;
     }
@@ -142,13 +136,13 @@ namespace cfs
     {
         {
             auto root = fs_.make_root_inode();
-            const auto entries = root.ls();
+            const auto entries = root->ls();
             const auto target = entries.find(name);
             if (target == entries.end()) return -ENOENT;
             if (fs_.block_attribute_.get<BlockStatusField>(target->second) != BlockStatus::SnapshotEntryPoint) {
                 return -EINVAL;
             }
-            root.delete_snapshot(name);
+            root->delete_snapshot(name);
         }
         static_cast<void>(repair());
         return 0;

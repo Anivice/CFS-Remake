@@ -23,6 +23,8 @@ namespace cfs
             {
                 file_.sync(offset, length);
             }
+
+            void barrier() override { file_.barrier(); }
         };
     }
 

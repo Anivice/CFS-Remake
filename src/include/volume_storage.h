@@ -28,6 +28,9 @@ namespace cfs
         /// Persist the byte range [offset, offset + length).
         /// The Volume is responsible for translating block indexes into byte ranges.
         virtual void sync(std::uint64_t offset, std::uint64_t length) = 0;
+
+        /// Make previously sync()ed ranges durable before a later phase.
+        virtual void barrier() { }
     };
 }
 

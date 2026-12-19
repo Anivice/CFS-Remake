@@ -2,7 +2,6 @@
 #define CFS_BLOCK_ALLOCATOR_H
 
 #include <cstdint>
-#include <mutex>
 #include <vector>
 
 #include "block_attribute_table.h"
@@ -18,8 +17,6 @@ namespace cfs
         MirroredBlockBitmap * bitmap_;
         Volume::HeaderAccessor * header_;
         BlockAttributeTable * block_attribute_;
-        Journal * journal_;
-        std::mutex mutex_;
 
     public:
         BlockAllocator(
@@ -28,19 +25,14 @@ namespace cfs
             BlockAttributeTable * block_attribute,
             Journal * journal);
 
-        /// allocate a new block
-        /// @return New block index
-        /// @throws cfs::error::no_more_free_spaces Space ran out
+        /// Allocate a previously free block. Protected by the filesystem's
+        /// root/inode block locks, so no second userspace mutex is needed.
         [[nodiscard]] uint64_t allocate();
 
-        /// deallocate a block
-        /// @param index Block index
+        /// Drop an active reference. A snapshot-owned block is left frozen.
         void deallocate(uint64_t index);
 
-        /// dump bitmap data
         [[nodiscard]] std::vector<uint8_t> dump_bitmap() const { return bitmap_->dump(); }
-
-        /// get allocation status of a block
         [[nodiscard]] bool is_allocated(const uint64_t index) const { return bitmap_->get_bit(index); }
     };
 }

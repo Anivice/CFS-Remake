@@ -21,14 +21,6 @@
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
-#define print_case(name) case cfs::name: ss << cfs::name##_c_str; break;
-#define print_default(data) default: ss << std::hex << (uint32_t)(data) << std::dec; break;
-
-#define replicate(name, sss) \
-    case cfs::name:             ss  << highlight(cfs::name##_c_str)             << sss; break; \
-    case cfs::name##_Completed: ss  << highlight(cfs::name##_Completed_c_str)   << sss; break; \
-    case cfs::name##_Failed:    ss  << highlight(cfs::name##_Failed_c_str)      << sss; break;
-
 std::string print_attribute(const uint32_t val)
 {
     const auto * attr_ = reinterpret_cast<const cfs::BlockAttribute *>(&val);
@@ -53,95 +45,8 @@ std::string print_attribute(const uint32_t val)
     }
     ss << "\n";
 
-    ss << "     Type (COW Backup):  ";
-    switch (attr.block_type_cow) {
-        case cfs::BlockType::IndexNode: ss << "Index"; break;
-        case cfs::BlockType::PointerBlock: ss << "Pointer"; break;
-        case cfs::BlockType::StorageBlock: ss << "Storage"; break;
-        case cfs::BlockType::CowRedundancy: ss << "Redundancy"; break;
-        default: ss << "Unknown (Possibly corruption)"; break;
-    }
-    ss << "\n";
-
     ss << "     Age:                " << std::dec << attr.allocation_oom_scan_per_refresh_count << " cycles\n";
     ss << "     CHECKSUM22:         " << std::hex << std::setw(6) << std::setfill('0') << attr.block_checksum << "\n";
-    return ss.str();
-}
-
-#define print_transaction_arg1(name) \
-    case cfs::name:             ss  << highlight(cfs::name##_c_str) << " " \
-                                    << std::dec << highlight_pos(action.action_data.action_plain.action_param1); break; \
-    case cfs::name##_Completed: ss  << highlight(cfs::name##_Completed_c_str) << " " \
-                                    << std::dec << highlight_pos(action.action_data.action_plain.action_param1); break; \
-    case cfs::name##_Failed:    ss  << highlight(cfs::name##_Failed_c_str) << " " \
-                                    << std::dec << highlight_pos(action.action_data.action_plain.action_param1); break;
-
-static std::string translate_action_into_literal(const cfs::JournalRecord & action)
-{
-    using namespace cfs::color;
-    std::stringstream ss;
-
-    auto highlight = [](const std::string & str)->std::string {
-        std::string replc = str;
-        cfs::utils::replace_all(replc, "_Completed", "");
-        cfs::utils::replace_all(replc, "_Failed", "");
-        const auto crc16 = CRC16::DDS_110::calc((const uint8_t*)replc.data(), replc.size());
-        return color(crc16 & 0x1F,(crc16 >> 5) & 0x1F,(crc16 >> 10) & 0x1F) + str + no_color();
-    };
-
-    auto highlight_val = [](const uint64_t val)->std::string {
-        return color(0,5,5) + std::to_string(val) + no_color();
-    };
-
-    auto highlight_pos = [](const uint64_t val)->std::string {
-        return color(5,0,5) + std::to_string(val) + no_color();
-    };
-
-    switch (action.action_data.action_plain.action)
-    {
-        case cfs::CorruptionDetected:
-            ss << color(0,0,0,5,0,0) << cfs::CorruptionDetected_c_str << " Type: " << color(5,0,0);
-            switch (action.action_data.action_plain.action_param0) {
-                print_case(BitmapMirrorInconsistent);
-                print_case(FilesystemBlockExhausted);
-                print_default(action.action_data.action_plain.action_param0)
-            }
-            ss << no_color();
-        break;
-
-        case cfs::AttemptedFixFinishedAndAssumedFine:
-            ss << highlight(cfs::AttemptedFixFinishedAndAssumedFine_c_str) << " ";
-            switch (action.action_data.action_plain.action_param0) {
-                print_case(BitmapMirrorInconsistent);
-                print_case(FilesystemBlockExhausted);
-                print_default(action.action_data.action_plain.action_param0)
-            }
-        break;
-
-        case cfs::GlobalTransaction:
-            ss << cfs::GlobalTransaction_c_str << " ";
-            switch (action.action_data.action_plain.action_param0) {
-                replicate(GlobalTransaction_AllocateBlock, "");
-                replicate(GlobalTransaction_DeallocateBlock, " At " << highlight_pos(action.action_data.action_plain.action_param1));
-                replicate(GlobalTransaction_CreateRedundancy,
-                        " For " << std::dec << highlight_pos(action.action_data.action_plain.action_param1)
-                        << " At " << highlight_pos(action.action_data.action_plain.action_param2));
-                replicate(FilesystemBitmapModification,
-                        " From " << std::dec << action.action_data.action_plain.action_param1
-                        << " To " << action.action_data.action_plain.action_param2
-                        << " At " << action.action_data.action_plain.action_param3)
-
-                // Majors
-                replicate(GlobalTransaction_Major_WriteInode,
-                    " Inode=" << highlight_val(action.action_data.action_plain.action_param1)
-                    << ", Offset=" << highlight_val(action.action_data.action_plain.action_param2)
-                    << ", Size=" << highlight_val(action.action_data.action_plain.action_param3)) // [Which inode] [Offset] [Size]
-                print_default(action.action_data.action_plain.action_param0);
-            }
-        break;
-        print_default(action.action_data.action_plain.action);
-    }
-
     return ss.str();
 }
 
@@ -212,16 +117,10 @@ namespace cfs
             if (fs_.mirrored_bitmap_.get_bit(i))
             {
                 const auto attr = fs_.block_attribute_.get(i);
-                if (attr.block_type == BlockType::CowRedundancy) {
-                    std::cout << color::bg_color(1,1,1);
-                    show_bit(fs_.block_attribute_.get<BlockTypeCowField>(i));
+                if (attr.block_status != BlockStatus::Available) {
+                    std::cout << color::bg_color(0,5,5);
                 }
-                else {
-                    if (attr.block_status != BlockStatus::Available) {
-                        std::cout << color::bg_color(0,5,5);
-                    }
-                    show_bit(attr.block_type);
-                }
+                show_bit(attr.block_type);
             } else {
                 std::cout << ".";
             }
@@ -234,10 +133,15 @@ namespace cfs
 
     void Shell::debug_cat_journal()
     {
-        const auto journal = this->fs_.journaling_.dump_actions();
-        std::ranges::for_each(journal, [](const JournalRecord & action) {
-            std::cout << translate_action_into_literal(action) << std::endl;
-        });
+        const auto status = this->fs_.journaling_.status();
+        if (!status.valid) {
+            std::cout << "journal: uninitialized or invalid header" << std::endl;
+            return;
+        }
+        std::cout << "journal: sequence=" << status.sequence
+                  << " state=" << (status.committed ? "committed" : "clean")
+                  << " blocks=" << status.block_count
+                  << " payload_bytes=" << status.payload_bytes << std::endl;
     }
 
     void Shell::debug_cat_attribute(const std::vector<std::string> &vec)
@@ -267,11 +171,7 @@ namespace cfs
             vales.emplace_back(line);
         };
 
-        printLine("MountTimestampField", head.runtime_info.mount_timestamp);
-        printLine("LastCheckTimestampField", head.runtime_info.last_check_timestamp);
-        printLine("clean", head.runtime_info.flags.clean);
         printLine("LastAllocatedBlockField", head.runtime_info.last_allocated_block);
-        printLine("AllocatedNonCowBlocksField", head.runtime_info.allocated_non_cow_blocks);
         printLine("RootInodePointerField", head.runtime_info.root_inode_pointer);
         utils::print_table(titles, vales, "Runtime Information");
     }

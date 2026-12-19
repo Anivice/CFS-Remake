@@ -153,7 +153,6 @@ void cfs::Inode::copy_on_write() // CoW entry
             referenced_inode_->mark_inode_dirty();
 
             if (inode_construct_info_.block_attribute->get<BlockStatusField>(old_) == BlockStatus::Available) {
-                inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(old_);
                 inode_construct_info_.block_attribute->set<BlockTypeField>(old_, BlockType::CowRedundancy);
             }
         }
@@ -168,13 +167,12 @@ void cfs::Inode::copy_on_write() // CoW entry
 
 void cfs::Inode::root_cow()
 {
-    std::vector<uint8_t> data_;
-    // create a new block
+    // The root has no parent directory to relink it. Allocate a fresh inode
+    // block, copy the whole inode record, and publish it through the super-
+    // block. Root metadata is ordinary inode data again: no global bitmap or
+    // attribute map is embedded in it.
     const auto new_inode_num_ = inode_construct_info_.block_manager->allocate();
-    // set attributes
     inode_construct_info_.block_attribute->set<BlockTypeField>(new_inode_num_, BlockType::IndexNode);
-
-    /// dump my own data to new inode
     {
         const auto new_lock = inode_construct_info_.parent_fs_governor->
                 lock(new_inode_num_ + static_info_->data_table_start);
@@ -182,73 +180,21 @@ void cfs::Inode::root_cow()
     }
 
     const auto old_ = current_referenced_inode_;
-    current_referenced_inode_ = new_inode_num_; // get new inode
+    current_referenced_inode_ = new_inode_num_;
     referenced_inode_.reset();
     referenced_inode_ = std::make_unique<InodeData>(new_inode_num_,
-                                                              inode_construct_info_.parent_fs_governor,
-                                                              inode_construct_info_.block_manager,
-                                                              inode_construct_info_.journal,
-                                                              inode_construct_info_.block_attribute); // relocate
-
-    ////////////////////////////////////////////////////////////////////////////////////////////////////////
-    /////////////  _    _______ _____ _____ _____  ______ _____   _____ _   _ ______ _____    //////////////
-    ///////////// | |  | | ___ \_   _|_   _|  ___| |  ___/  ___| |_   _| \ | ||  ___|  _  |   //////////////
-    ///////////// | |  | | |_/ / | |   | | | |__   | |_  \ `--.    | | |  \| || |_  | | | |   //////////////
-    ///////////// | |/\| |    /  | |   | | |  __|  |  _|  `--. \   | | | . ` ||  _| | | | |   //////////////
-    ///////////// \  /\  / |\ \ _| |_  | | | |___  | |   /\__/ /  _| |_| |\  || |   \ \_/ /   //////////////
-    /////////////  \/  \/\_| \_|\___/  \_/ \____/  \_|   \____/   \___/\_| \_/\_|    \___/    //////////////
-    ////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-    // [DENTRY ENTRY POINTER] -> 8 bytes, 64bit pointer
-    // [BITMAP]             -> Compressed
-    // [INODE]              -> Compressed
-    // [STATIC DATA]        -> Uncompressed, placeholder
-    // [DENTRY ENTRY]
-
-    const auto bitmap_dump = referenced_inode_->block_manager_->dump_bitmap();
-    // const auto attribute_dump = referenced_inode_->block_attribute_->dump();
-    std::vector<uint8_t> inode_metadata(referenced_inode_->block_size_);
-    std::memcpy(inode_metadata.data(), referenced_inode_->inode_effective_lock_.data(),
-                referenced_inode_->inode_effective_lock_.size());
-
-    data_.resize(bitmap_dump.size() /* + attribute_dump.size() */ + inode_metadata.size()); // we keep this buffer
-    /// so that less malloc is called
-    /// data will be overwritten anyway so
-
-    uint64_t offset = 0;
-    auto write_to_buffer = [&](const std::vector<uint8_t> & buffer) {
-        std::memcpy(data_.data() + offset, buffer.data(), buffer.size());
-        offset += buffer.size();
-    };
-
-    write_to_buffer(bitmap_dump);
-    // write_to_buffer(attribute_dump);
-    write_to_buffer(inode_metadata);
-    const auto empty_size =
-        (static_info_->data_block_attribute_table_end - static_info_->data_block_attribute_table_start) * static_info_->block_size + /* attribute map */
-        (static_info_->data_bitmap_end - static_info_->data_bitmap_start) * static_info_->block_size /* bitmap */;
-
-    const auto data_compressed = utils::arithmetic::compress(data_);
-    dentry_start_ = data_compressed.size() + sizeof(dentry_start_) + empty_size; // so save_dentry_unblocked() knows where to continue
-
-    offset = 0;
-
-    referenced_inode_->resize(dentry_start_);
-    offset += referenced_inode_->write(reinterpret_cast<char *>(&dentry_start_), sizeof(uint64_t), offset);
-    offset += referenced_inode_->write(reinterpret_cast<const char *>(data_compressed.data()), data_compressed.size(), offset);
-    /// Now, we have written all the metadata:
-    save_dentry_unblocked();
-
-    // relink root
-    inode_construct_info_.parent_fs_governor->header.set_info<RootInodePointerField>(new_inode_num_);
+        inode_construct_info_.parent_fs_governor,
+        inode_construct_info_.block_manager,
+        inode_construct_info_.journal,
+        inode_construct_info_.block_attribute);
     referenced_inode_->metadata->st_ino = new_inode_num_;
     referenced_inode_->mark_inode_dirty();
 
-    // change old to redundancy
     if (inode_construct_info_.block_attribute->get<BlockStatusField>(old_) == BlockStatus::Available) {
-        inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(old_);
         inode_construct_info_.block_attribute->set<BlockTypeField>(old_, BlockType::CowRedundancy);
     }
+
+    inode_construct_info_.parent_fs_governor->header.set_info<RootInodePointerField>(new_inode_num_);
 }
 
 uint64_t cfs::Inode::copy_on_write_invoked_from_child(const uint64_t cow_index, const std::vector<uint8_t> &content)
@@ -313,82 +259,70 @@ cfs::Inode::Inode(
 
 void cfs::Inode::resize(const uint64_t size)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     referenced_inode_->resize(size);
 }
 
 uint64_t cfs::Inode::read(char *data, const uint64_t size, const uint64_t offset)
 {
-    std::lock_guard lock(operation_mutex_);
     return referenced_inode_->read(data, size, offset);
 }
 
 uint64_t cfs::Inode::write(const char *data, const uint64_t size, const uint64_t offset)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->write(data, size, offset);
 }
 
 void cfs::Inode::chdev(const dev_t dev)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->chdev(dev);
 }
 
 void cfs::Inode::chrdev(const dev_t dev)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->chrdev(dev);
 }
 
 void cfs::Inode::chmod(const mode_t mode)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->chmod(mode);
 }
 
 void cfs::Inode::chown(const uid_t uid, const gid_t gid)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->chown(uid, gid);
 }
 
 void cfs::Inode::set_atime(const timespec st_atim)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->set_atime(st_atim);
 }
 
 void cfs::Inode::set_ctime(const timespec st_ctim)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->set_ctime(st_ctim);
 }
 
 void cfs::Inode::set_mtime(const timespec st_mtim)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->set_mtime(st_mtim);
 }
 
 uint64_t cfs::Inode::size()
 {
-    std::lock_guard lock(operation_mutex_);
     return size_unblocked();
 }
 
 cfs::stat cfs::Inode::get_stat()
 {
-    std::lock_guard lock(operation_mutex_);
     return get_stat_unblocked();
 }
 
@@ -404,7 +338,6 @@ cfs::Directory::Directory(
     if (inode_type() != S_IFDIR) {
         throw error::cannot_initialize_dentry_on_non_dentry_inodes();
     }
-    std::lock_guard lock(operation_mutex_);
     read_dentry_unblocked();
 }
 
@@ -412,7 +345,6 @@ cfs::Directory::dentry_pairs_t cfs::Directory::ls()
 {
     // updated from disk and should change sync with the memory so, just read memory
     dentry_pairs_t pairs;
-    std::lock_guard lock(operation_mutex_);
     for (const auto& [name, pointer] : dentry_map_) {
         pairs.emplace(name, pointer);
     }
@@ -421,7 +353,6 @@ cfs::Directory::dentry_pairs_t cfs::Directory::ls()
 
 void cfs::Directory::unlink(const std::string & name)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     const auto it = dentry_map_.find(name);
     cfs_assert_simple(it != dentry_map_.end());
@@ -453,7 +384,6 @@ void cfs::Directory::unlink(const std::string & name)
 
 uint64_t cfs::Directory::erase_entry(const std::string &name)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write();
     const auto ptr = dentry_map_.find(name);
     cfs_assert_simple (ptr != dentry_map_.end());
@@ -466,7 +396,6 @@ uint64_t cfs::Directory::erase_entry(const std::string &name)
 
 void cfs::Directory::add_entry(const std::string &name, const uint64_t index)
 {
-    std::lock_guard lock(operation_mutex_);
     copy_on_write();
     const auto ptr = dentry_map_.find(name);
     cfs_assert_simple (ptr == dentry_map_.end());
@@ -516,171 +445,181 @@ void cfs::Directory::collect_reachable_unblocked(std::vector<uint8_t> &bits)
     }
 }
 
+void cfs::Directory::refresh_snapshot_statuses()
+{
+    const uint64_t map_size = static_info_->data_table_end - static_info_->data_table_start;
+    const uint64_t map_bytes = (static_info_->data_bitmap_end - static_info_->data_bitmap_start) * static_info_->block_size;
+    std::vector<uint8_t> snapshot_union(map_bytes, 0);
+    std::vector<uint8_t> snapshot_roots(map_size, 0);
+
+    for (const auto & [entry_name, pointer] : dentry_map_) {
+        (void)entry_name;
+        if (pointer >= map_size) continue;
+        if (inode_construct_info_.block_attribute->get<BlockStatusField>(pointer) != BlockStatus::SnapshotEntryPoint) continue;
+        snapshot_roots[pointer] = 1;
+        Directory snapshot_root(pointer,
+            inode_construct_info_.parent_fs_governor,
+            inode_construct_info_.block_manager,
+            inode_construct_info_.journal,
+            inode_construct_info_.block_attribute,
+            this);
+        const auto bitmap = snapshot_root.read_snapshot_bitmap(map_bytes);
+        for (uint64_t i = 0; i < map_bytes; ++i) snapshot_union[i] |= bitmap[i];
+    }
+
+    for (uint64_t i = 0; i < map_size; ++i) {
+        const auto expected = snapshot_roots[i]
+            ? BlockStatus::SnapshotEntryPoint
+            : reachable_bit(snapshot_union, i) ? BlockStatus::SnapshotBlock : BlockStatus::Available;
+        if (inode_construct_info_.block_attribute->get<BlockStatusField>(i) != expected) {
+            inode_construct_info_.block_attribute->set<BlockStatusField>(i, expected);
+        }
+    }
+}
+
+std::vector<uint8_t> cfs::Directory::read_snapshot_bitmap(const uint64_t bitmap_bytes)
+{
+    const auto snapshot_stat = referenced_inode_->get_stat();
+    cfs_assert_simple(snapshot_stat.st_size >= static_cast<off_t>(
+        bitmap_bytes + sizeof(SnapshotBitmapFooter)));
+    SnapshotBitmapFooter footer{};
+    cfs_assert_simple(referenced_inode_->read(
+        reinterpret_cast<char *>(&footer), sizeof(footer),
+        static_cast<uint64_t>(snapshot_stat.st_size) - sizeof(footer)) == sizeof(footer));
+    cfs_assert_simple(footer.magic == cfs_snapshot_bitmap_magic);
+    cfs_assert_simple(footer.bitmap_bytes == bitmap_bytes);
+
+    const uint64_t bitmap_offset = static_cast<uint64_t>(snapshot_stat.st_size) - sizeof(footer) - bitmap_bytes;
+    std::vector<uint8_t> bitmap(bitmap_bytes, 0);
+    cfs_assert_simple(referenced_inode_->read(
+        reinterpret_cast<char *>(bitmap.data()), bitmap_bytes, bitmap_offset) == bitmap_bytes);
+    cfs_assert_simple(footer.bitmap_checksum == utils::arithmetic::hash64(bitmap.data(), bitmap.size()));
+    return bitmap;
+}
+
 void cfs::Directory::snapshot(const std::string &name)
 {
-    std::lock_guard<std::mutex> lock(operation_mutex_);
     copy_on_write();
     cfs_assert_simple(parent_inode_ == nullptr);
-    bool success = false;
-    CFS_TRANSACTION(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotCreation);
-    std::vector<uint8_t> root_raw_dump;
-    uint64_t old_dentry_start_ = 0;
-    std::vector<uint64_t> level3s;
 
+    std::vector<uint8_t> root_raw_dump;
     uint64_t new_inode_index = 0;
     {
         auto new_inode = make_inode_unblocked<Directory>(name);
-        root_raw_dump.resize(referenced_inode_->get_stat().st_size);
-        referenced_inode_->read(reinterpret_cast<char *>(root_raw_dump.data()), root_raw_dump.size(), 0);
-        new_inode.write(reinterpret_cast<char *>(root_raw_dump.data()), root_raw_dump.size(), 0);
+        const auto root_stat = referenced_inode_->get_stat();
+        root_raw_dump.resize(static_cast<std::size_t>(root_stat.st_size));
+        if (!root_raw_dump.empty()) {
+            referenced_inode_->read(reinterpret_cast<char *>(root_raw_dump.data()), root_raw_dump.size(), 0);
+            new_inode.write(reinterpret_cast<char *>(root_raw_dump.data()), root_raw_dump.size(), 0);
+        }
         new_inode_index = new_inode.current_referenced_inode_;
     }
 
-    // force CoW updates from now on
-    for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
-    {
-        const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->is_allocated(i) && attr.block_status == BlockStatus::Available) {
+    // Freeze every block that is currently live before making the shadow root.
+    // CoW paths only reclassify old blocks whose status is Available; this
+    // keeps the old snapshot-reachable blocks from being marked redundant.
+    for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++) {
+        if (inode_construct_info_.block_manager->is_allocated(i)
+            && inode_construct_info_.block_attribute->get<BlockStatusField>(i) == BlockStatus::Available) {
             inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::SnapshotBlock);
         }
     }
 
-    // remove all snapshot links in new root shadow copy
+    // Remove snapshot links from the snapshot's own root shadow copy.
     {
-        Directory new_dentry = Directory(new_inode_index,
+        Directory new_dentry(new_inode_index,
             inode_construct_info_.parent_fs_governor,
             inode_construct_info_.block_manager,
             inode_construct_info_.journal,
             inode_construct_info_.block_attribute,
             this);
 
-        const auto dentry_map_local = dentry_map_; // erase_entry will cause a CoW that will, in turn, modify dentry_map_
-        // that means for loop will be reference an object that no longer exists, thus we use a local copy instead of direct global
-        // object
-        for (const auto & [ptr_name, ptr]: dentry_map_local)
-        {
+        const auto dentry_map_local = dentry_map_;
+        for (const auto & [ptr_name, ptr]: dentry_map_local) {
             if (inode_construct_info_.block_attribute->get<BlockStatusField>(ptr) == BlockStatus::SnapshotEntryPoint
-                || !inode_construct_info_.block_manager->is_allocated(ptr) /* CoW refresh happened, and this inode was not notified */
-                || ptr_name == name) // me
-            {
-                new_dentry.erase_entry(ptr_name); // CoW is enforced, so any updates should not temper the root
+                || !inode_construct_info_.block_manager->is_allocated(ptr)
+                || ptr_name == name) {
+                new_dentry.erase_entry(ptr_name);
             }
         }
-
-        new_dentry.copy_on_write(); // force at least one copy of CoW
-
-        // update reference
+        new_dentry.copy_on_write();
         new_inode_index = new_dentry.current_referenced_inode_;
     }
 
-    // under current root, add snapshot entry link
+    // Link the snapshot into the active root.
     dentry_map_.emplace(name, new_inode_index);
     dentry_map_reversed_search_map_.emplace(new_inode_index, name);
     save_dentry_unblocked();
 
-    const auto map_size = static_info_->data_table_end - static_info_->data_table_start;
-    const auto map_bytes = (static_info_->data_bitmap_end - static_info_->data_bitmap_start) * static_info_->block_size;
+    const uint64_t map_bytes = (static_info_->data_bitmap_end - static_info_->data_bitmap_start) * static_info_->block_size;
 
-    // A snapshot entry owns exactly the blocks reachable from its root tree.
-    // This reachability bitmap, not a per-block reference counter, is the
-    // authoritative record used by offline deletion and fsck.
+    // The snapshot owns a normal inode data stream.  Its ordinary compressed
+    // dentry payload is followed by [bitmap][footer]; the footer locates and
+    // checks the bitmap.  No part of the allocation bitmap or attribute map is
+    // embedded in the inode any more.
+    {
+    Directory snapshot_root(new_inode_index,
+        inode_construct_info_.parent_fs_governor,
+        inode_construct_info_.block_manager,
+        inode_construct_info_.journal,
+        inode_construct_info_.block_attribute,
+        this);
+
+    auto & snapshot_data = *snapshot_root.referenced_inode_;
+    const uint64_t bitmap_offset = static_cast<uint64_t>(snapshot_data.get_stat().st_size);
     std::vector<uint8_t> reachable_bitmap(map_bytes, 0);
-    {
-        Directory snapshot_root(new_inode_index,
-            inode_construct_info_.parent_fs_governor,
-            inode_construct_info_.block_manager,
-            inode_construct_info_.journal,
-            inode_construct_info_.block_attribute,
-            this);
-        snapshot_root.collect_reachable_unblocked(reachable_bitmap);
-        old_dentry_start_ = snapshot_root.dentry_start_;
-        level3s = snapshot_root.referenced_inode_->linearize_all_blocks().level3_pointers;
+    if (map_bytes != 0) {
+        snapshot_data.write(reinterpret_cast<const char *>(reachable_bitmap.data()), map_bytes, bitmap_offset);
     }
+    const uint64_t footer_offset = bitmap_offset + map_bytes;
+    SnapshotBitmapFooter footer{
+        .magic = cfs_snapshot_bitmap_magic,
+        .bitmap_bytes = map_bytes,
+        .bitmap_checksum = 0,
+    };
+    snapshot_data.write(reinterpret_cast<const char *>(&footer), sizeof(footer), footer_offset);
 
-    auto replace_write = [this, &level3s](const std::vector<uint8_t> & data, const uint64_t offset)
-    {
-        const uint64_t bytes = data.size();
-        const uint64_t start = offset;
-        const uint64_t start_block = start / static_info_->block_size;
-        const uint64_t first_block_skip = start % static_info_->block_size;
-        const uint64_t first_block_write = bytes > (static_info_->block_size - first_block_skip)
-            ? (static_info_->block_size - first_block_skip)
-            : (bytes - first_block_skip);
-        const uint64_t rest_of_the_bytes = bytes - first_block_write;
-        const uint64_t rest_continuous = rest_of_the_bytes / static_info_->block_size;
-        const uint64_t last_block_write = rest_of_the_bytes % static_info_->block_size;
+    // The bitmap includes the data/pointer blocks that hold the bitmap itself,
+    // so collect after the placeholder has allocated all of its storage.
+    snapshot_root.collect_reachable_unblocked(reachable_bitmap);
 
-        uint64_t src_offset = 0;
-        auto replace_write_sig = [&](const uint64_t block, const uint64_t size, const uint64_t w_off) {
-            const auto blk_lock = inode_construct_info_.parent_fs_governor->lock(level3s[block] + static_info_->data_table_start);
-            std::memcpy(blk_lock.mutable_data() + w_off, data.data() + src_offset, size);
-            src_offset += size;
-        };
-
-        // without CoW, in place replace
-        replace_write_sig(start_block, first_block_write, first_block_skip);
-        for (uint64_t i = 1; i <= rest_continuous; i++) {
-            replace_write_sig(start_block + i, static_info_->block_size, 0);
-        }
-        if (last_block_write != 0) {
-            replace_write_sig(start_block + rest_continuous + 1, last_block_write, 0);
+    auto overwrite_in_place = [&](const uint64_t offset, const void * source, const uint64_t bytes) {
+        const auto level3 = snapshot_data.linearize_all_blocks().level3_pointers;
+        const uint64_t block_size = static_info_->block_size;
+        uint64_t done = 0;
+        while (done < bytes) {
+            const uint64_t position = offset + done;
+            const uint64_t data_index = position / block_size;
+            const uint64_t in_block = position % block_size;
+            const uint64_t chunk = std::min<uint64_t>(bytes - done, block_size - in_block);
+            cfs_assert_simple(data_index < level3.size());
+            const auto block = inode_construct_info_.parent_fs_governor->lock(
+                level3[data_index] + static_info_->data_table_start);
+            std::memcpy(block.mutable_data() + in_block,
+                static_cast<const char *>(source) + done, chunk);
+            done += chunk;
         }
     };
 
-    /// [dentry_start_]
-    /// [Compressed Metadata]
-    /// [Attribute Map, size=(data_block_attribute_table_end - data_block_attribute_table_start) * block_size]
-    /// [Bitmap, size=(data_bitmap_end - data_bitmap_start) * block_size]
-    /// -> dentry_start_
-    /// [Dentry, compressed]
-
-    // Write the snapshot's reachability bitmap into its reserved metadata area.
-    replace_write(reachable_bitmap, old_dentry_start_ - map_bytes);
-
-    // then we mark again to mask any missing ones during CoW
-    for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
-    {
-        const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->is_allocated(i))
-        {
-            if (attr.block_status == BlockStatus::Available) {
-                inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::SnapshotBlock);
-            }
-
-        }
+    overwrite_in_place(bitmap_offset, reachable_bitmap.data(), map_bytes);
+    footer.bitmap_checksum = utils::arithmetic::hash64(reachable_bitmap.data(), reachable_bitmap.size());
+    overwrite_in_place(footer_offset, &footer, sizeof(footer));
     }
 
-    // set new inode as snapshot entry point
+    // Release snapshot_root's inode lock before status refresh opens it again.
     inode_construct_info_.block_attribute->set<BlockStatusField>(new_inode_index,
-                                                             BlockStatus::SnapshotEntryPoint);
-
-    inode_construct_info_.parent_fs_governor->sync(); // sync when snapshot
-    success = true;
+        BlockStatus::SnapshotEntryPoint);
+    refresh_snapshot_statuses();
+    inode_construct_info_.parent_fs_governor->sync();
 }
 
 void cfs::Directory::revert(const std::string &name)
 {
-    std::lock_guard<std::mutex> lock(operation_mutex_);
-    cfs_assert_simple(parent_inode_ == nullptr); // force root
-    bool success = false;
-    CFS_TRANSACTION(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotCreation);
+    cfs_assert_simple(parent_inode_ == nullptr);
 
     const auto ptr = dentry_map_.find(name);
     cfs_assert_simple(ptr != dentry_map_.end());
 
-    // remove all post snapshot changes
-    for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
-    {
-        if (inode_construct_info_.block_manager->is_allocated(i))
-        {
-            if (inode_construct_info_.block_attribute->get<BlockStatusField>(i) == BlockStatus::Available) {
-                inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(i);
-                inode_construct_info_.block_attribute->set<BlockTypeField>(i, BlockType::CowRedundancy);
-            }
-        }
-    }
-
-    // backup snapshot entries
     std::vector < std::pair < std::string, uint64_t > > snapshot_entry_list;
     for (const auto & [pointer_name, pointer] : dentry_map_) {
         if (inode_construct_info_.block_attribute->get<BlockStatusField>(pointer) == BlockStatus::SnapshotEntryPoint) {
@@ -688,9 +627,7 @@ void cfs::Directory::revert(const std::string &name)
         }
     }
 
-    // get inode
     const uint64_t inode_pointer = ptr->second;
-    // make a dentry from that
     current_referenced_inode_ = inode_pointer;
     referenced_inode_.reset();
     referenced_inode_ = std::make_unique<InodeData>(inode_pointer,
@@ -699,53 +636,29 @@ void cfs::Directory::revert(const std::string &name)
         inode_construct_info_.journal,
         inode_construct_info_.block_attribute);
 
-    // reinit dentry
+    // The snapshot's file data ends with its bitmap footer.  Reading its
+    // dentry still works because the dentry frame ends before the footer;
+    // root_cow then makes a new active root and save_dentry_unblocked shrinks
+    // the active file back to just [dentry_start][magic][compressed dentry].
     dentry_map_.clear();
     dentry_map_reversed_search_map_.clear();
     read_dentry_unblocked();
-    root_cow(); // force a CoW to redirect root, skip check (we will discard)
+    root_cow();
 
-    // add missing snapshot entry link
-    for (const auto & [pointer_name, pointer] : snapshot_entry_list)
-    {
+    for (const auto & [pointer_name, pointer] : snapshot_entry_list) {
         if (pointer != current_referenced_inode_) {
             dentry_map_.emplace(pointer_name, pointer);
             dentry_map_reversed_search_map_.emplace(pointer, pointer_name);
         }
     }
 
-    save_dentry_unblocked(); // save on disk
-
-    // reset reference state
-    for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
-    {
-        const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->is_allocated(i))
-        {
-            if (attr.block_status == BlockStatus::Available) {
-                inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::SnapshotBlock);
-            }
-
-        }
-    }
-
-    uint64_t non_cow_blocks = 0;
-    for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
-    {
-        const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->is_allocated(i)) {
-            non_cow_blocks += (attr.block_type != 0x00) ? 1 : 0;
-        }
-    }
-
-    inode_construct_info_.parent_fs_governor->header.set_info<AllocatedNonCowBlocksField>(non_cow_blocks);
-    inode_construct_info_.parent_fs_governor->sync(); // sync when snapshot
-    success = true;
+    save_dentry_unblocked();
+    refresh_snapshot_statuses();
+    inode_construct_info_.parent_fs_governor->sync();
 }
 
 void cfs::Directory::delete_snapshot(const std::string &name)
 {
-    std::lock_guard<std::mutex> lock(operation_mutex_);
     copy_on_write();
     cfs_assert_simple(parent_inode_ == nullptr);
 
@@ -756,18 +669,8 @@ void cfs::Directory::delete_snapshot(const std::string &name)
         throw error::invalid_argument("snapshot deletion requires a snapshot entry");
     }
 
-    bool success = false;
-    CFS_TRANSACTION(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotDeletion);
-
     const uint64_t map_size = static_info_->data_table_end - static_info_->data_table_start;
     const uint64_t map_bytes = (static_info_->data_bitmap_end - static_info_->data_bitmap_start) * static_info_->block_size;
-
-    auto read_snapshot_bitmap = [&](Directory &snapshot) {
-        std::vector<uint8_t> bitmap(map_bytes, 0);
-        const uint64_t bitmap_start = snapshot.dentry_start_ - map_bytes;
-        snapshot.referenced_inode_->read(reinterpret_cast<char *>(bitmap.data()), map_bytes, bitmap_start);
-        return bitmap;
-    };
 
     std::vector<uint8_t> target_bitmap;
     {
@@ -777,12 +680,9 @@ void cfs::Directory::delete_snapshot(const std::string &name)
             inode_construct_info_.journal,
             inode_construct_info_.block_attribute,
             this);
-        target_bitmap = read_snapshot_bitmap(snapshot_root);
+        target_bitmap = snapshot_root.read_snapshot_bitmap(map_bytes);
     }
 
-    // The active tree does not own snapshot subtrees. Snapshot entries are
-    // skipped by collect_reachable_unblocked; their bitmaps are independent
-    // ownership records.
     std::vector<uint8_t> active_bitmap(map_bytes, 0);
     collect_reachable_unblocked(active_bitmap);
 
@@ -799,54 +699,23 @@ void cfs::Directory::delete_snapshot(const std::string &name)
             inode_construct_info_.journal,
             inode_construct_info_.block_attribute,
             this);
-        const auto bitmap = read_snapshot_bitmap(snapshot_root);
-        for (uint64_t i = 0; i < map_bytes; ++i) {
-            remaining_snapshot_union[i] |= bitmap[i];
-        }
+        const auto bitmap = snapshot_root.read_snapshot_bitmap(map_bytes);
+        for (uint64_t i = 0; i < map_bytes; ++i) remaining_snapshot_union[i] |= bitmap[i];
     }
 
-    // Recompute ownership after removing this snapshot. A block may be
-    // reclaimed only when the target snapshot is its sole owner.
     for (uint64_t i = 0; i < map_size; ++i) {
         const bool in_target = reachable_bit(target_bitmap, i);
         const bool owned_elsewhere = reachable_bit(active_bitmap, i)
             || reachable_bit(remaining_snapshot_union, i)
             || remaining_snapshot_roots[i];
         if (in_target && !owned_elsewhere) {
-            inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(i);
             inode_construct_info_.block_attribute->set<BlockTypeField>(i, BlockType::CowRedundancy);
-        }
-    }
-
-    // SnapshotBlock/SnapshotEntryPoint are a rebuildable shorthand for the
-    // union of snapshot ownership bitmaps.
-    for (uint64_t i = 0; i < map_size; ++i) {
-        const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (remaining_snapshot_roots[i]) {
-            if (attr.block_status != BlockStatus::SnapshotEntryPoint) {
-                inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::SnapshotEntryPoint);
-            }
-        } else if (reachable_bit(remaining_snapshot_union, i)) {
-            if (attr.block_status != BlockStatus::SnapshotBlock) {
-                inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::SnapshotBlock);
-            }
-        } else if (attr.block_status != BlockStatus::Available) {
-            inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::Available);
         }
     }
 
     dentry_map_.erase(name);
     dentry_map_reversed_search_map_.erase(target_index);
     save_dentry_unblocked();
-
-    uint64_t non_cow_blocks = 0;
-    for (uint64_t i = 0; i < map_size; ++i) {
-        const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->is_allocated(i)) {
-            non_cow_blocks += (attr.block_type != 0x00) ? 1 : 0;
-        }
-    }
-    inode_construct_info_.parent_fs_governor->header.set_info<AllocatedNonCowBlocksField>(non_cow_blocks);
+    refresh_snapshot_statuses();
     inode_construct_info_.parent_fs_governor->sync();
-    success = true;
 }

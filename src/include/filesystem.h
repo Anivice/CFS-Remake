@@ -61,7 +61,7 @@ namespace cfs
 
         using vpath_t = std::vector<std::string>;
 
-        Directory make_root_inode();
+        std::shared_ptr<Directory> make_root_inode();
 
         template < class InodeType >
         requires (std::is_same_v<InodeType, Inode> || std::is_same_v<InodeType, Directory>)

@@ -56,6 +56,9 @@ namespace cfs::io
         /// handled here because mmap backends may expose smaller blocks than a page.
         /// @throws cfs::error::assertion_failed Can't sync
         void sync(std::uint64_t offset, std::uint64_t length);
+
+        /// Flush all writes performed by sync() to the backing file.
+        void barrier();
     };
 }
 

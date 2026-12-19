@@ -24,8 +24,10 @@ using namespace cfs::error;
 
 namespace cfs
 {
-    Directory FileSystem::make_root_inode() {
-        return make_child_inode<Directory>(cfs_basic_filesystem_->header.get_info<RootInodePointerField>(), nullptr);
+    std::shared_ptr<Directory> FileSystem::make_root_inode() {
+        return std::make_shared<Directory>(
+            cfs_basic_filesystem_->header.get_info<RootInodePointerField>(),
+            cfs_basic_filesystem_.get(), &block_manager_, &journaling_, &block_attribute_, nullptr);
     }
 
     FileSystem::deferenced_pairs_t FileSystem::deference_inode_from_path(vpath_t path)
@@ -36,9 +38,7 @@ namespace cfs
             path.pop_back();
 
             std::vector < std::shared_ptr < Directory > > dentries;
-            dentries.push_back(
-                std::make_shared<Directory>(cfs_basic_filesystem_->header.get_info<RootInodePointerField>(),
-                cfs_basic_filesystem_.get(), &block_manager_, &journaling_, &block_attribute_, nullptr));
+            dentries.push_back(make_root_inode());
 
             auto deference = [&](const std::string & name)
             {
@@ -80,13 +80,7 @@ namespace cfs
 
         /// return root
         return {
-            .child = std::make_shared<Directory>(
-                cfs_basic_filesystem_->header.get_info<RootInodePointerField>(),
-                cfs_basic_filesystem_.get(),
-                &block_manager_,
-                &journaling_,
-                &block_attribute_,
-                nullptr),
+            .child = make_root_inode(),
             .parents = { nullptr }
         };
     }
@@ -127,6 +121,8 @@ namespace cfs
 
     int FileSystem::do_getattr(const std::string & path, struct stat *stbuf) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -139,6 +135,8 @@ namespace cfs
 
     int FileSystem::do_readdir(const std::string &path, std::vector<std::string> &entries) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             auto [child, parents]
@@ -160,10 +158,12 @@ namespace cfs
 
     int FileSystem::do_mkdir(const std::string & path, const mode_t mode) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
-                return -EINVAL; // WTF, mkdir without a fucking name?
+                return -EINVAL; // an empty path has no target name
             }
 
             const auto target = vpath.back();
@@ -194,6 +194,7 @@ namespace cfs
                 new_dentry.set_mtime(utils::get_timespec());
                 new_dentry.set_atime(utils::get_timespec());
                 new_dentry.set_ctime(utils::get_timespec());
+                journaling_.commit();
                 return 0;
             }
 
@@ -204,6 +205,8 @@ namespace cfs
 
     int FileSystem::do_chown(const std::string &path, const uid_t uid, const gid_t gid) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -215,6 +218,7 @@ namespace cfs
 
             child->chown(uid, gid);
             child->set_ctime(utils::get_timespec());
+            journaling_.commit();
             return 0;
         }
         GENERAL_CATCH()
@@ -222,6 +226,8 @@ namespace cfs
 
     int FileSystem::do_chmod(const std::string &path, mode_t mode) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -233,6 +239,7 @@ namespace cfs
 
             child->chmod(mode);
             child->set_ctime(utils::get_timespec());
+            journaling_.commit();
             return 0;
         }
         GENERAL_CATCH()
@@ -240,6 +247,8 @@ namespace cfs
 
     int FileSystem::do_create(const std::string &path, const mode_t mode) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -272,6 +281,7 @@ namespace cfs
                 inode.set_mtime(utils::get_timespec());
                 inode.set_atime(utils::get_timespec());
                 inode.set_ctime(utils::get_timespec());
+                journaling_.commit();
                 return 0;
             }
 
@@ -282,7 +292,10 @@ namespace cfs
 
     int FileSystem::do_flush() noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
+            auto root = make_root_inode();
             cfs_basic_filesystem_->sync();
             return 0;
         }
@@ -291,6 +304,8 @@ namespace cfs
 
     int FileSystem::do_access(const std::string &path, int mode) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -314,6 +329,8 @@ namespace cfs
 
     int FileSystem::do_open(const std::string &path) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -325,6 +342,8 @@ namespace cfs
 
     int FileSystem::do_read(const std::string &path, char *buffer, const size_t size, const off_t offset) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -336,6 +355,8 @@ namespace cfs
 
     int FileSystem::do_write(const std::string &path, const char * buffer, const size_t size, const off_t offset) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -350,13 +371,17 @@ namespace cfs
                 child->set_atime(utils::get_timespec());
                 child->set_ctime(utils::get_timespec());
             }
-            return static_cast<int>(child->write(buffer, size, offset));
+            const int result = static_cast<int>(child->write(buffer, size, offset));
+            journaling_.commit();
+            return result;
         }
         GENERAL_CATCH()
     }
 
     int FileSystem::do_utimens(const std::string &path, const timespec tv[2]) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -367,6 +392,7 @@ namespace cfs
             child->set_atime(tv[0]);
             child->set_ctime(utils::get_timespec());
             child->set_mtime(tv[1]);
+            journaling_.commit();
             return 0;
         }
         GENERAL_CATCH()
@@ -374,6 +400,8 @@ namespace cfs
 
     int FileSystem::do_unlink(const std::string &path) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -402,6 +430,7 @@ namespace cfs
                 dentry.set_mtime(utils::get_timespec());
                 dentry.set_atime(utils::get_timespec());
                 dentry.set_ctime(utils::get_timespec());
+                journaling_.commit();
                 return 0;
             }
 
@@ -412,6 +441,8 @@ namespace cfs
 
     int FileSystem::do_rmdir(const std::string &path) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -455,6 +486,7 @@ namespace cfs
                 dentry.set_mtime(utils::get_timespec());
                 dentry.set_atime(utils::get_timespec());
                 dentry.set_ctime(utils::get_timespec());
+                journaling_.commit();
                 return 0;
             }
 
@@ -465,6 +497,8 @@ namespace cfs
 
     int FileSystem::do_truncate(const std::string &path, const off_t size) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -476,6 +510,7 @@ namespace cfs
             child->set_atime(utils::get_timespec());
             child->set_ctime(utils::get_timespec());
             child->resize(size);
+            journaling_.commit();
             return 0;
         }
         GENERAL_CATCH()
@@ -483,6 +518,8 @@ namespace cfs
 
     int FileSystem::do_symlink(const std::string & path, const std::string & target) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto target_vpath = path::split(target);
             if (target_vpath.empty()) {
@@ -515,6 +552,7 @@ namespace cfs
                 inode.set_mtime(utils::get_timespec());
                 inode.set_atime(utils::get_timespec());
                 inode.set_ctime(utils::get_timespec());
+                journaling_.commit();
                 return 0;
             }
 
@@ -525,14 +563,17 @@ namespace cfs
 
     int FileSystem::do_snapshot(const std::string & name) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             if (name.empty() || name == "." || name == ".." ||
                 name.find('/') != std::string::npos || name.find('\0') != std::string::npos) {
                 return -EINVAL;
             }
             auto root = make_root_inode();
-            if (root.ls().contains(name)) return -EEXIST;
-            root.snapshot(name);
+            if (root->ls().contains(name)) return -EEXIST;
+            root->snapshot(name);
+            journaling_.commit();
             return 0;
         }
         GENERAL_CATCH()
@@ -540,13 +581,16 @@ namespace cfs
 
     int FileSystem::do_rollback(const std::string & name) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto root = make_root_inode();
-            const auto entries = root.ls();
+            const auto entries = root->ls();
             const auto it = entries.find(name);
             if (it == entries.end()) return -ENOENT;
             if (!is_snapshot_root(it->second)) return -EINVAL;
-            root.revert(name);
+            root->revert(name);
+            journaling_.commit();
             return 0;
         }
         GENERAL_CATCH()
@@ -554,6 +598,8 @@ namespace cfs
 
     int FileSystem::do_rename(const std::string &path, const std::string &new_path, int flags) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto source_vpath = path::split(path);
             auto target_vpath = path::split(new_path);
@@ -637,6 +683,7 @@ namespace cfs
                 target_parent_inode.set_ctime(utils::get_timespec());
             }
 
+            journaling_.commit();
             return 0;
         }
         GENERAL_CATCH()
@@ -644,6 +691,8 @@ namespace cfs
 
     int FileSystem::do_fallocate(const std::string & path, const int mode, const off_t offset, const off_t length) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -682,6 +731,7 @@ namespace cfs
                     inode.set_atime(utils::get_timespec());
                     inode.set_ctime(utils::get_timespec());
                 }
+                journaling_.commit();
                 return 0;
             }
 
@@ -692,6 +742,8 @@ namespace cfs
 
     int FileSystem::do_readlink(const std::string &path, char * buffer, const size_t size) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parents]
@@ -709,6 +761,8 @@ namespace cfs
 
     int FileSystem::do_mknod(const std::string &path, const mode_t mode, const dev_t device) noexcept
     {
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -738,6 +792,7 @@ namespace cfs
                 inode.set_mtime(utils::get_timespec());
                 inode.set_atime(utils::get_timespec());
                 inode.set_ctime(utils::get_timespec());
+                journaling_.commit();
                 return 0;
             }
 
@@ -748,13 +803,24 @@ namespace cfs
 
     struct statvfs FileSystem::do_fstat() noexcept
     {
-        const auto used = cfs_basic_filesystem_->header.get_info<AllocatedNonCowBlocksField>();
+        const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
+        (void)root_serialization_guard;
+        auto root = make_root_inode(); // serialise accounting against mutations
+        const uint64_t count = cfs_basic_filesystem_->static_info_.data_table_end
+            - cfs_basic_filesystem_->static_info_.data_table_start;
+        uint64_t used = 0;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (block_manager_.is_allocated(i)
+                && block_attribute_.get<BlockTypeField>(i) != BlockType::CowRedundancy) {
+                ++used;
+            }
+        }
         struct statvfs status{};
         status.f_bsize = cfs_basic_filesystem_->static_info_.block_size;
         status.f_frsize = cfs_basic_filesystem_->static_info_.block_size;
-        status.f_blocks = cfs_basic_filesystem_->static_info_.data_table_end - cfs_basic_filesystem_->static_info_.data_table_start;
-        status.f_bfree = status.f_blocks - used;
-        status.f_bavail = status.f_blocks - used;
+        status.f_blocks = count;
+        status.f_bfree = count - used;
+        status.f_bavail = count - used;
         status.f_files = 0;
         status.f_ffree = 0;
         status.f_favail = 0;
