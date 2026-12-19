@@ -101,14 +101,17 @@ CFS_TEST(volume_sync_is_block_scoped_and_on_demand)
     const std::uint64_t block_size = volume.static_info_.block_size;
     const std::uint64_t last_block = volume.static_info_.blocks - 1;
 
-    // Constructing a Volume updates both superblock copies (mount flag/timestamp).
+    // Constructing a Volume updates four head and four tail header copies.
     CFS_CHECK(state.syncs.empty());
     volume.sync();
-    CFS_CHECK_EQ(state.syncs.size(), std::size_t(2));
-    CFS_CHECK_EQ(state.syncs[0].offset, std::uint64_t(0));
-    CFS_CHECK_EQ(state.syncs[0].length, block_size);
-    CFS_CHECK_EQ(state.syncs[1].offset, last_block * block_size);
-    CFS_CHECK_EQ(state.syncs[1].length, block_size);
+    CFS_CHECK_EQ(state.syncs.size(), cfs_header_copies);
+    for (std::uint64_t i = 0; i < cfs_header_copies; ++i) {
+        const std::uint64_t block = i < cfs_header_copies_per_side
+            ? i
+            : last_block + 1 - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
+        CFS_CHECK_EQ(state.syncs[i].offset, block * block_size);
+        CFS_CHECK_EQ(state.syncs[i].length, block_size);
+    }
 
     state.syncs.clear();
     {
@@ -145,9 +148,13 @@ CFS_TEST(volume_sync_is_block_scoped_and_on_demand)
     const auto root = volume.header.get_info<RootInodePointerField>();
     volume.header.set_info<RootInodePointerField>(root);
     volume.sync();
-    CFS_CHECK_EQ(state.syncs.size(), std::size_t(2));
-    CFS_CHECK_EQ(state.syncs[0].offset, std::uint64_t(0));
-    CFS_CHECK_EQ(state.syncs[1].offset, last_block * block_size);
+    CFS_CHECK_EQ(state.syncs.size(), cfs_header_copies);
+    for (std::uint64_t i = 0; i < cfs_header_copies; ++i) {
+        const std::uint64_t block = i < cfs_header_copies_per_side
+            ? i
+            : last_block + 1 - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
+        CFS_CHECK_EQ(state.syncs[i].offset, block * block_size);
+    }
 }
 
 CFS_TEST(volume_sync_failure_keeps_the_blocks_dirty)
@@ -167,9 +174,9 @@ CFS_TEST(volume_sync_failure_keeps_the_blocks_dirty)
     CFS_CHECK(state.syncs.empty());
 
     volume.sync();
-    CFS_CHECK_EQ(state.syncs.size(), std::size_t(2));
-    CFS_CHECK_EQ(state.syncs[0].offset, std::uint64_t(0));
-    CFS_CHECK_EQ(state.syncs[1].offset,
+    CFS_CHECK_EQ(state.syncs.size(), cfs_header_copies);
+    CFS_CHECK_EQ(state.syncs.front().offset, std::uint64_t(0));
+    CFS_CHECK_EQ(state.syncs.back().offset,
                  (volume.static_info_.blocks - 1) * volume.static_info_.block_size);
 
     state.syncs.clear();

@@ -525,30 +525,80 @@ CFS_TEST(format_superblock_is_self_consistent)
     cfs::test::TempVolume disk(2 * 1024 * 1024, 512, "unit-test");
     const Superblock raw = read_raw_superblock(disk.path());
     CFS_CHECK_EQ(raw.magic, cfs_magic_number);
-    CFS_CHECK_EQ(raw.static_info_checksum, cfs::utils::arithmetic::hash64(raw.static_info));
-    CFS_CHECK_EQ(raw.static_info_checksum_dup, raw.static_info_checksum);
-    CFS_CHECK_EQ(std::memcmp(&raw.static_info, &raw.static_info_dup, sizeof(raw.static_info)), 0);
+    CFS_CHECK_EQ(raw.format_version, cfs_disk_format_version);
+    CFS_CHECK_EQ(raw.header_size, cfs_header_size);
+    CFS_CHECK_EQ(raw.checksum, cfs::superblock_checksum(raw));
+    {
+        Superblock unsealed = raw;
+        unsealed.checksum = 0;
+        CFS_CHECK_EQ(raw.checksum, cfs::utils::arithmetic::hash64(
+            reinterpret_cast<const uint8_t *>(&unsealed), sizeof(unsealed)));
+    }
     CFS_CHECK_EQ(std::string(raw.static_info.label), std::string("unit-test"));
     CFS_CHECK_EQ(raw.static_info.block_size, uint64_t(512));
     CFS_CHECK_EQ(raw.static_info.blocks, uint64_t(2 * 1024 * 1024 / 512));
 
     const auto & info = raw.static_info;
+    CFS_CHECK_EQ(info.data_bitmap_start, cfs_header_copies_per_side);
     CFS_CHECK(info.data_bitmap_start < info.data_bitmap_end);
     CFS_CHECK_EQ(info.data_bitmap_end, info.data_bitmap_backup_start);
     CFS_CHECK_EQ(info.data_bitmap_backup_end, info.data_block_attribute_table_start);
     CFS_CHECK_EQ(info.data_block_attribute_table_end, info.data_table_start);
     CFS_CHECK_EQ(info.data_table_end, info.journal_start);
-    CFS_CHECK_EQ(info.journal_end, info.blocks - 1);
+    CFS_CHECK_EQ(info.journal_end, info.blocks - cfs_header_copies_per_side);
     CFS_CHECK(info.data_table_end - info.data_table_start > 0);
 
-    const Superblock tail = read_raw_superblock(disk.path(),
-        static_cast<std::streamoff>((info.blocks - 1) * info.block_size));
-    CFS_CHECK_EQ(tail.magic, cfs_magic_number);
-    CFS_CHECK_EQ(std::memcmp(&tail.static_info, &raw.static_info, sizeof(raw.static_info)), 0);
+    for (uint64_t i = 0; i < cfs_header_copies; ++i) {
+        const uint64_t block = i < cfs_header_copies_per_side
+            ? i
+            : info.blocks - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
+        const Superblock copy = read_raw_superblock(disk.path(), static_cast<std::streamoff>(block * info.block_size));
+        CFS_CHECK_EQ(copy.magic, cfs_magic_number);
+        CFS_CHECK_EQ(copy.checksum, raw.checksum);
+        CFS_CHECK_EQ(std::memcmp(&copy, &raw, sizeof(raw)), 0);
+    }
 
     cfs::test::VolumeStack stack(disk.path());
     CFS_CHECK_EQ(stack.volume.static_info_.block_size, uint64_t(512));
     CFS_CHECK_EQ(stack.volume.header.get_info<RootInodePointerField>(), uint64_t(0));
+}
+
+CFS_TEST(volume_header_majority_vote_and_repair)
+{
+    cfs::test::TempVolume disk(1024 * 1024);
+    const Superblock raw = read_raw_superblock(disk.path());
+    const auto block_size = raw.static_info.block_size;
+    const auto blocks = raw.static_info.blocks;
+
+    auto corrupt_byte = [&](const uint64_t byte_offset) {
+        std::fstream stream(disk.path(), std::ios::in | std::ios::out | std::ios::binary);
+        stream.seekp(static_cast<std::streamoff>(byte_offset));
+        const char bad = static_cast<char>(0x7f);
+        stream.write(&bad, 1);
+    };
+
+    // One bad copy is outvoted by seven good copies and repaired on mount.
+    corrupt_byte(block_size);
+    {
+        cfs::MmapVolume volume(disk.path());
+        CFS_CHECK_EQ(volume.static_info_.block_size, block_size);
+        CFS_CHECK_EQ(volume.static_info_.blocks, blocks);
+        const Superblock first = read_raw_superblock(disk.path());
+        for (uint64_t i = 0; i < cfs_header_copies; ++i) {
+            const uint64_t block = i < cfs_header_copies_per_side
+                ? i
+                : blocks - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
+            const Superblock copy = read_raw_superblock(disk.path(), static_cast<std::streamoff>(block * block_size));
+            CFS_CHECK_EQ(copy.checksum, cfs::superblock_checksum(copy));
+            CFS_CHECK_EQ(std::memcmp(&copy, &first, sizeof(Superblock)), 0);
+        }
+    }
+
+    // Four valid copies are not a majority of eight: refuse instead of guessing.
+    for (uint64_t block = 0; block < cfs_header_copies_per_side; ++block) {
+        corrupt_byte(block * block_size);
+    }
+    CFS_CHECK_THROWS(cfs::MmapVolume(disk.path()), cfs::error::filesystem_head_corrupt_and_unable_to_recover);
 }
 
 CFS_TEST(format_rejects_invalid_block_sizes)

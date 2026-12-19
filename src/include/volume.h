@@ -105,16 +105,14 @@ namespace cfs
 
         private:
             Volume * parent_ = nullptr;
-            const uint64_t tailing_header_blk_id_ = 0;
             Superblock * fs_head = nullptr;
-            Superblock * fs_end = nullptr;
             std::mutex mtx_;
 
-            /// get runtime info from header blocks (both tailing and leading)
+            /// get runtime info from the canonical header copy
             /// @return Runtime info
             Superblock::RuntimeInfo load();
 
-            /// set runtime info to header blocks (both tailing and leading)
+            /// Set runtime info in all header copies, bump generation and reseal.
             /// @param info New runtime info
             void set(const Superblock::RuntimeInfo &info);
 

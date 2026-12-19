@@ -34,9 +34,18 @@ namespace cfs
     constexpr auto cfs_implementation_version = CFS_IMPLEMENT_VERSION;
     constexpr auto cfs_standard_version = CFS_STANDARD_VERSION;
 
+    /// Each volume has several independent copies of this 512-byte record:
+    /// four at the front and four at the back.  The checksum covers the whole
+    /// record with the checksum field itself zeroed; generation increases on
+    /// every committed header update.
     struct Superblock
     {
-        uint64_t magic; // fs magic
+        uint64_t magic;
+        uint64_t generation;
+        uint64_t checksum;
+        uint32_t format_version;
+        uint32_t header_size;
+
         struct StaticInfo {
             char label [64];
             uint64_t block_size;
@@ -45,22 +54,18 @@ namespace cfs
             uint64_t data_bitmap_end;
             uint64_t data_bitmap_backup_start;
             uint64_t data_bitmap_backup_end;
-            uint64_t data_block_attribute_table_start; // attribute is 16 byte for each data block
+            uint64_t data_block_attribute_table_start;
             uint64_t data_block_attribute_table_end;
             uint64_t data_table_start;
             uint64_t data_table_end;
             uint64_t journal_start;
             uint64_t journal_end;
         };
-
-        StaticInfo static_info; // static info
-        StaticInfo static_info_dup; // static info, dup
-        uint64_t static_info_checksum; // static info checksum
-        uint64_t static_info_checksum_dup; // static info checksum, dup
+        StaticInfo static_info;
 
         struct RuntimeInfo {
-            uint64_t mount_timestamp;       // when was the last time it's mounted
-            uint64_t last_check_timestamp;  // last time check ran
+            uint64_t mount_timestamp;
+            uint64_t last_check_timestamp;
             struct {
                 uint64_t clean:1;
                 uint64_t _reserved:63;
@@ -69,23 +74,19 @@ namespace cfs
             uint64_t allocated_non_cow_blocks;
             uint64_t root_inode_pointer;
         };
-        RuntimeInfo runtime_info; // runtime info
-        RuntimeInfo runtime_info_cow; // cow of the last change
-        uint64_t runtime_info_checksum; // runtime info
-        uint64_t runtime_info_checksum_cow; // crc64 of cow of the last change
+        RuntimeInfo runtime_info;
 
-        struct {
-            uint64_t _1;
-            uint64_t _2;
-            uint64_t _3;
-            uint64_t _4;
-            uint64_t _5;
-            uint64_t _6;
-            uint64_t _7;
-        } _reserved_;
+        uint64_t _reserved[34];
     };
     static_assert(sizeof(Superblock) == cfs_header_size, "Faulty header size");
     constexpr uint64_t cfs_minimum_size = 1024 * 1024 * 1;
+    constexpr uint32_t cfs_disk_format_version = 2;
+    constexpr uint64_t cfs_header_copies_per_side = 4;
+    constexpr uint64_t cfs_header_copies = cfs_header_copies_per_side * 2;
+
+    /// Compute/seal the checksum of one superblock copy.
+    [[nodiscard]] uint64_t superblock_checksum(const Superblock & superblock) noexcept;
+    void seal_superblock(Superblock & superblock) noexcept;
 
     enum BlockStatus : uint8_t {
         Available = 0x00,

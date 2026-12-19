@@ -88,13 +88,13 @@ void cfs::cat_header(const Superblock & head)
 
     printLine("Block size", std::to_string(head.static_info.block_size), "/");
     printLine("Addressable region", gen_info(0, head.static_info.blocks));
-    printLine("FILE SYSTEM HEAD", gen_info(0, 1));
+    printLine("FILE SYSTEM HEAD", gen_info(0, cfs_header_copies_per_side));
     printLine("DATA REGION BITMAP", gen_info(head.static_info.data_bitmap_start, head.static_info.data_bitmap_end));
     printLine("DATA BITMAP BACKUP", gen_info(head.static_info.data_bitmap_backup_start, head.static_info.data_bitmap_backup_end));
     printLine("DATA BLOCK ATTRIBUTE", gen_info(head.static_info.data_block_attribute_table_start, head.static_info.data_block_attribute_table_end));
     printLine("DATA BLOCK", gen_info(head.static_info.data_table_start, head.static_info.data_table_end));
     printLine("JOURNAL REGION", gen_info(head.static_info.journal_start, head.static_info.journal_end));
-    printLine("FILE SYSTEM HEAD BACKUP", gen_info(head.static_info.blocks - 1, head.static_info.blocks));
+    printLine("FILE SYSTEM HEAD BACKUP", gen_info(head.static_info.blocks - cfs_header_copies_per_side, head.static_info.blocks));
     cfs::utils::print_table(title, lines, "Disk Overview");
 }
 
@@ -110,6 +110,9 @@ cfs::Superblock make_head(const uint64_t file_size, const uint64_t block_size, c
     using namespace cfs;
     Superblock head{};
     head.magic = cfs_magic_number;
+    head.format_version = cfs_disk_format_version;
+    head.header_size = cfs_header_size;
+    head.generation = 0;
 
     // ────── basic sanity checks ──────
     if (constexpr int SECTOR_SIZE = 512;
@@ -121,7 +124,10 @@ cfs::Superblock make_head(const uint64_t file_size, const uint64_t block_size, c
     head.static_info.block_size        = block_size;
     head.static_info.blocks            = file_size / block_size;
     std::strncpy(head.static_info.label, label.c_str(), sizeof(head.static_info.label));
-    const uint64_t body_size           = head.static_info.blocks - 2;     // head & tail
+    if (head.static_info.blocks <= cfs_header_copies) {
+        throw error::invalid_argument("Not enough space");
+    }
+    const uint64_t body_size           = head.static_info.blocks - cfs_header_copies; // four head and four tail copies
     const uint64_t journaling_section_size = std::max<uint64_t>(body_size / 100, 32);
     if (body_size <= journaling_section_size) {
         throw error::invalid_argument("Not enough space");
@@ -137,7 +143,7 @@ cfs::Superblock make_head(const uint64_t file_size, const uint64_t block_size, c
     const uint64_t data_block_attribute_region = utils::arithmetic::count_cell_with_cell_size(bytes_per_block, data_blocks * 4ULL);
 
     // ────── carve the regions ──────
-    uint64_t block_offset = 1;                 // block 0 is the head itself
+    uint64_t block_offset = cfs_header_copies_per_side; // four head and four tail header copies
 
     head.static_info.data_bitmap_start = block_offset;
     head.static_info.data_bitmap_end   = block_offset + data_block_bitmap;
@@ -156,17 +162,15 @@ cfs::Superblock make_head(const uint64_t file_size, const uint64_t block_size, c
     block_offset += data_blocks;
 
     head.static_info.journal_start = block_offset;
-    head.static_info.journal_end   = head.static_info.blocks - 1;
+    head.static_info.journal_end   = head.static_info.blocks - cfs_header_copies_per_side;
 
     // ────── checksum & timestamps ──────
-    head.static_info_checksum = head.static_info_checksum_dup = utils::arithmetic::hash64(head.static_info);
-    head.static_info_dup = head.static_info;
-
     const auto now = utils::get_timestamp();
     head.runtime_info.mount_timestamp = head.runtime_info.last_check_timestamp = now;
 
     head.runtime_info.allocated_non_cow_blocks = 1; // root
 
+    seal_superblock(head);
     cat_header(head);
     return head;
 }
@@ -195,11 +199,15 @@ void cfs::make_cfs(const std::string &path_to_block_file, const uint64_t block_s
     zero_out(0, head.static_info.data_bitmap_backup_end);
     zero_out(head.static_info.journal_start, head.static_info.journal_start + 1);
     zero_out(head.static_info.journal_end - 1, head.static_info.journal_end);
+    zero_out(head.static_info.blocks - cfs_header_copies_per_side, head.static_info.blocks);
     ilog("Discarding finished\n");
 
-    ilog("Writing header to file...");
-    std::memcpy(file.data(), &head, sizeof(head)); // head
-    std::memcpy(file.data() + file.size() - sizeof(head), &head, sizeof(head)); // tail
+    ilog("Writing header copies to file...");
+    for (uint64_t i = 0; i < cfs_header_copies_per_side; ++i) {
+        std::memcpy(file.data() + i * head.static_info.block_size, &head, sizeof(head));
+        std::memcpy(file.data() + (head.static_info.blocks - cfs_header_copies_per_side + i)
+                * head.static_info.block_size, &head, sizeof(head));
+    }
     ilog("done.\n");
 
     // The formatter writes the raw image before a Volume exists, so it must
@@ -210,7 +218,8 @@ void cfs::make_cfs(const std::string &path_to_block_file, const uint64_t block_s
               head.static_info.block_size);
     file.sync((head.static_info.journal_end - 1) * head.static_info.block_size,
               head.static_info.block_size);
-    file.sync(file.size() - sizeof(head), sizeof(head));
+    file.sync((head.static_info.blocks - cfs_header_copies_per_side) * head.static_info.block_size,
+              cfs_header_copies_per_side * head.static_info.block_size);
     file.close();
 
     ilog("Set up root and bitmap..");

@@ -31,36 +31,46 @@ void cfs::Volume::BlockLockTable::LockBitmap::create(const uint64_t size)
     cfs::Bitmap::init(size);
 }
 
+uint64_t superblock_checksum(const Superblock & superblock) noexcept
+{
+    Superblock copy = superblock;
+    copy.checksum = 0;
+    return utils::arithmetic::hash64(reinterpret_cast<const uint8_t *>(&copy), sizeof(copy));
+}
+
+void seal_superblock(Superblock & superblock) noexcept
+{
+    superblock.checksum = 0;
+    superblock.checksum = superblock_checksum(superblock);
+}
+
 cfs::Superblock::RuntimeInfo cfs::Volume::HeaderAccessor::load()
 {
-    auto blk0 = parent_->lock(0);
-    auto blk_last = parent_->lock(tailing_header_blk_id_);
-    const auto ret = fs_head->runtime_info;
-    return ret;
+    return fs_head->runtime_info;
 }
 
 void cfs::Volume::HeaderAccessor::set(const Superblock::RuntimeInfo & info)
 {
-    // first, lock both
-    auto blk0 = parent_->lock(0);
-    auto blk_last = parent_->lock(tailing_header_blk_id_);
+    Superblock updated = *fs_head;
+    updated.runtime_info = info;
+    ++updated.generation;
+    seal_superblock(updated);
 
-    // then, cow
-    fs_head->runtime_info_cow = fs_head->runtime_info;
-    fs_end->runtime_info_cow = fs_end->runtime_info;
-
-    // then, we load in
-    fs_head->runtime_info = info;
-    fs_end->runtime_info = info;
-
-    parent_->mark_dirty(0);
-    parent_->mark_dirty(tailing_header_blk_id_);
+    const auto & block_count = parent_->static_info_.blocks;
+    for (uint64_t i = 0; i < cfs_header_copies; ++i) {
+        const uint64_t block = i < cfs_header_copies_per_side
+            ? i
+            : block_count - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
+        auto * destination = reinterpret_cast<Superblock *>(parent_->block_address(block));
+        *destination = updated;
+        parent_->mark_dirty(block);
+    }
+    fs_head = reinterpret_cast<Superblock *>(parent_->block_address(0));
 }
 
 cfs::Superblock cfs::Volume::HeaderAccessor::get_info()
 {
     std::lock_guard lock(mtx_);
-    auto blk0 = parent_->lock(0);
     return *fs_head;
 }
 
@@ -100,121 +110,114 @@ void cfs::Volume::BlockLockTable::unlock(const uint64_t index)
     cv.notify_all();
 }
 
+namespace
+{
+    bool geometry_is_valid(const Superblock & superblock) noexcept
+    {
+        const auto & info = superblock.static_info;
+        if (info.block_size < 512 || (info.block_size & (info.block_size - 1)) != 0) return false;
+        if (info.blocks <= cfs_header_copies) return false;
+        if (info.data_bitmap_start != cfs_header_copies_per_side) return false;
+        if (!(info.data_bitmap_start < info.data_bitmap_end
+            && info.data_bitmap_end == info.data_bitmap_backup_start
+            && info.data_bitmap_backup_start < info.data_bitmap_backup_end
+            && info.data_bitmap_backup_end == info.data_block_attribute_table_start
+            && info.data_block_attribute_table_start < info.data_block_attribute_table_end
+            && info.data_block_attribute_table_end == info.data_table_start
+            && info.data_table_start < info.data_table_end
+            && info.data_table_end == info.journal_start
+            && info.journal_start < info.journal_end
+            && info.journal_end == info.blocks - cfs_header_copies_per_side)) return false;
+        return info.journal_start < info.blocks - cfs_header_copies_per_side;
+    }
+
+    bool is_valid_copy(const Superblock & superblock) noexcept
+    {
+        return superblock.magic == cfs_magic_number
+            && superblock.format_version == cfs_disk_format_version
+            && superblock.header_size == cfs_header_size
+            && superblock.checksum == superblock_checksum(superblock)
+            && geometry_is_valid(superblock);
+    }
+}
+
 cfs::Volume::Volume(std::unique_ptr<VolumeStorage> storage)
     : storage_(std::move(storage)), static_info_({})
 {
     if (!storage_) {
         throw error::invalid_argument("Volume storage must not be null");
     }
-    if (storage_->size() < sizeof(Superblock)) {
+
+    const auto storage_size = storage_->size();
+    if (storage_size < sizeof(Superblock)) {
         throw error::cannot_even_read_cfs_header_in_that_small_tiny_file();
     }
-    // get basic info
-    auto * header_temp = (Superblock *)storage_->data();
-    auto * header_temp_tail = (Superblock *)(storage_->data() + storage_->size() - sizeof(Superblock));
-    if (header_temp->magic != cfs_magic_number) {
+
+    // Header copies live at the first and last four block addresses.  Locate
+    // one valid copy first (normally copy zero); only then is block size known.
+    const Superblock * first_valid = nullptr;
+    bool saw_magic = false;
+    for (uint64_t offset = 0; offset + sizeof(Superblock) <= storage_size; offset += 512) {
+        const auto * candidate = reinterpret_cast<const Superblock *>(storage_->data() + offset);
+        if (candidate->magic == cfs_magic_number) saw_magic = true;
+        if (is_valid_copy(*candidate)) {
+            first_valid = candidate;
+            break;
+        }
+    }
+
+    if (first_valid == nullptr) {
+        if (saw_magic) throw error::filesystem_head_corrupt_and_unable_to_recover();
         throw error::not_even_a_cfs_filesystem();
     }
 
-    header_temp->runtime_info_cow = header_temp->runtime_info;
-    header_temp->runtime_info.flags.clean = 0;
-    header_temp->runtime_info.mount_timestamp = utils::get_timestamp();
-    header_temp_tail->runtime_info_cow = header_temp_tail->runtime_info;
-    header_temp_tail->runtime_info = header_temp->runtime_info;
+    const auto block_size = first_valid->static_info.block_size;
+    const auto block_count = first_valid->static_info.blocks;
 
-    const auto static_info_crc64 = utils::arithmetic::hash64(header_temp->static_info);
-    const auto static_info_dup_checksum = utils::arithmetic::hash64(header_temp->static_info_dup);
-    std::map < uint64_t, decltype(header_temp->static_info) > static_info_map;
-    std::vector < std::pair < uint64_t, decltype(header_temp->static_info) > > static_info_vector;
-    bool patch_zeros = false;
-    Superblock::StaticInfo static_info_patch = { };
-    auto push = [&](const uint64_t crc64, const decltype(header_temp->static_info) & info)
-    {
-        if (info.block_size == 0 || info.blocks == 0
-            || info.data_bitmap_backup_start == 0
-            || info.data_bitmap_backup_end == 0
-            || info.data_bitmap_start == 0
-            || info.data_bitmap_end == 0
-            || info.data_block_attribute_table_start == 0
-            || info.data_block_attribute_table_end == 0
-            || info.data_table_start == 0
-            || info.data_table_end == 0
-            || info.journal_start == 0
-            || info.journal_end == 0)
-        {
-            patch_zeros = true;
-            return; // ignore obvious faulty ones
-        }
-        static_info_map[crc64] = info;
-        static_info_vector.emplace_back(crc64, info);
-    };
-    push(static_info_crc64, header_temp->static_info);
-    push(static_info_dup_checksum, header_temp->static_info_dup);
-    push(header_temp->static_info_checksum, header_temp->static_info);
-    push(header_temp->static_info_checksum_dup, header_temp->static_info_dup);
-    push(static_info_crc64, header_temp_tail->static_info);
-    push(static_info_dup_checksum, header_temp_tail->static_info_dup);
-    push(header_temp_tail->static_info_checksum, header_temp_tail->static_info);
-    push(header_temp_tail->static_info_checksum_dup, header_temp_tail->static_info_dup);
-
-    if (static_info_map.size() > 1) // different checksum
-    {
-        // count which one has the highest similarity
-        std::map < uint64_t /* checksum */, uint64_t /* appearances */ > appearances;
-        std::ranges::for_each(static_info_vector | std::views::keys, [&](const uint64_t index) { appearances[index]++; });
-        uint64_t most_appeared_crc64 = 0, most_appeared_crc64_count = 0;
-        std::ranges::for_each(appearances, [&](const std::pair <uint64_t, uint64_t> & index)
-        {
-            if (most_appeared_crc64_count < index.second)
-            {
-                most_appeared_crc64 = index.first;
-                most_appeared_crc64_count = index.second;
-            }
-        });
-
-        if (most_appeared_crc64_count != 1)
-        {
-            header_temp->static_info                    = static_info_map[most_appeared_crc64];
-            header_temp->static_info_dup                = header_temp->static_info;
-            header_temp->static_info_checksum           = most_appeared_crc64;
-            header_temp->static_info_checksum_dup       = most_appeared_crc64;
-            header_temp_tail->static_info               = header_temp->static_info;
-            header_temp_tail->static_info_dup           = header_temp->static_info;
-            header_temp_tail->static_info_checksum      = header_temp->static_info_checksum;
-            header_temp_tail->static_info_checksum_dup  = header_temp->static_info_checksum;
-            static_info_patch = header_temp->static_info;
-        }
-        else
-        {
-            throw error::filesystem_head_corrupt_and_unable_to_recover();
+    std::vector<Superblock> valid_copies;
+    std::vector<uint64_t> valid_blocks;
+    for (uint64_t i = 0; i < cfs_header_copies; ++i) {
+        const uint64_t block = i < cfs_header_copies_per_side
+            ? i
+            : block_count - cfs_header_copies_per_side + (i - cfs_header_copies_per_side);
+        const uint64_t offset = block * block_size;
+        if (offset + sizeof(Superblock) > storage_size) continue;
+        Superblock copy{};
+        std::memcpy(&copy, storage_->data() + offset, sizeof(copy));
+        if (is_valid_copy(copy)) {
+            valid_copies.push_back(copy);
+            valid_blocks.push_back(block);
         }
     }
 
-    if (patch_zeros)
-    {
-        if (static_info_map.size() == 1) {
-            static_info_patch = static_info_map.begin()->second;
+    // Four copies at the head and four at the tail.  A candidate needs a
+    // strict majority (at least five of eight) to be accepted.  A torn crash
+    // image without a majority is left to fsck instead of guessing.
+    std::size_t winner = valid_copies.size();
+    for (std::size_t i = 0; i < valid_copies.size(); ++i) {
+        std::size_t votes = 0;
+        for (std::size_t j = 0; j < valid_copies.size(); ++j) {
+            if (std::memcmp(&valid_copies[i], &valid_copies[j], sizeof(Superblock)) == 0) ++votes;
         }
-        header_temp->static_info            = static_info_patch;
-        header_temp->static_info_dup        = static_info_patch;
-        header_temp_tail->static_info       = static_info_patch;
-        header_temp_tail->static_info_dup   = static_info_patch;
+        if (votes >= (cfs_header_copies / 2 + 1)) {
+            winner = i;
+            break;
+        }
+    }
+    if (winner == valid_copies.size()) {
+        throw error::filesystem_head_corrupt_and_unable_to_recover();
     }
 
-    *const_cast<Superblock::StaticInfo *>(&static_info_) = header_temp->static_info;
+    const Superblock & canonical = valid_copies[winner];
+    *const_cast<Superblock::StaticInfo *>(&static_info_) = canonical.static_info;
 
-    // init header
     header.parent_ = this;
-    *const_cast<uint64_t *>(&header.tailing_header_blk_id_) = static_info_.blocks - 1;
-    header.fs_head = header_temp;
-    header.fs_end = header_temp_tail;
+    header.fs_head = reinterpret_cast<Superblock *>(storage_->data() + valid_blocks[winner] * block_size);
     *const_cast<uint64_t *>(&bitlocker_.blocks_) = static_info_.blocks;
     bitlocker_.init();
 
-    // Header recovery and the runtime_info update above wrote both copies.
-    mark_dirty(0);
-    mark_dirty(static_info_.blocks - 1);
-
+    // Update the runtime state and write every copy with a new generation.
+    // This also repairs the minority/invalid copies after a majority vote.
     decltype(Superblock::RuntimeInfo::flags) flags = { .clean = 0 };
     static_assert(sizeof(flags) == sizeof(uint64_t));
     header.set_info<cfs::RuntimeFlagsField>(*reinterpret_cast<uint64_t *>(&flags));
