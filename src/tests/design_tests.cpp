@@ -65,7 +65,10 @@ CFS_TEST(format_solver_takes_the_largest_data_region_that_fits)
     }
 
     const uint64_t requested_journal = 100;
-    const auto report = cfs::make_cfs(path, block_size, "layout", requested_journal);
+    io::MappedFile image(path);
+    const auto report = cfs::make_cfs(image.data(), image.size(), block_size, "layout", requested_journal);
+    image.sync(0, image.size());
+    image.barrier();
     const uint64_t total_blocks = total_bytes / block_size;
     const uint64_t body = total_blocks - cfs_header_copies;
     auto metadata_blocks = [&](const uint64_t data_blocks) {
@@ -85,7 +88,7 @@ CFS_TEST(format_solver_takes_the_largest_data_region_that_fits)
     CFS_CHECK_EQ(report.max_transaction_blocks,
         report.payload_blocks * block_size / (block_size + sizeof(uint64_t)));
 
-    CFS_CHECK_THROWS(cfs::make_cfs(path, block_size, "bad-budget", cfs_journal_header_blocks),
+    CFS_CHECK_THROWS(cfs::make_cfs(image.data(), image.size(), block_size, "bad-budget", cfs_journal_header_blocks),
                      cfs::error::invalid_argument);
 }
 

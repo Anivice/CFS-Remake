@@ -12,6 +12,8 @@
 # include <cstdlib>
 # include <sys/ioctl.h>
 # include <pthread.h>
+
+#include "format.h"
 namespace utils = cfs::utils;
 
 utils::OptionSpecList mountMainArgument = {
@@ -364,9 +366,14 @@ int mount_main(int argc, char **argv)
         const int d_fuse_argc = static_cast<int>(fuse_args.size()) + 1;
         char ** d_fuse_argv = fuse_argv.get();
 
-        cfs_entity_ptr = dest != "-" ? std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MmapVolume>(dest))
-            : std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MemoryVolume>(
-                std::vector<char>(std::strtoull(parsed.at("size").c_str(), nullptr, 10))));
+        if (dest != "-") {
+            cfs_entity_ptr = std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MmapVolume>(dest));
+        } else {
+            const uint64_t memory_size = std::strtoull(parsed.at("size").c_str(), nullptr, 10);
+            std::vector<char> image(memory_size);
+            static_cast<void>(cfs::make_cfs(image.data(), image.size(), 4096, "memory"));
+            cfs_entity_ptr = std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MemoryVolume>(std::move(image)));
+        }
         return fuse_redirect(d_fuse_argc, d_fuse_argv);
     }
     catch (const std::exception & e)

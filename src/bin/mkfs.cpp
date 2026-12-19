@@ -9,6 +9,7 @@
 #include "error.h"
 #include "utils.h"
 #include "format.h"
+#include "mapped_file.h"
 #include "args.h"
 #include "routes.h"
 #include "version.h"
@@ -73,7 +74,11 @@ int mkfs_main(int argc, char** argv)
                 }
             }
 
-            const auto report = cfs::make_cfs(path, block_size, label, journal_blocks);
+            cfs::io::MappedFile image(path);
+            const auto report = cfs::make_cfs(image.data(), image.size(), block_size, label, journal_blocks);
+            image.sync(0, image.size());
+            image.barrier();
+            image.close();
             std::cout << "data_blocks=" << report.data_blocks
                       << " journal_blocks=" << report.journal_blocks
                       << " max_transaction_blocks=" << report.max_transaction_blocks << "\n";

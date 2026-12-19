@@ -15,6 +15,7 @@
 #include "block_bitmap.h"
 #include "format.h"
 #include "journal.h"
+#include "mapped_file.h"
 #include "mmap_volume.h"
 #include "volume.h"
 
@@ -71,7 +72,12 @@ namespace cfs::test
             if (truncate_result != 0) {
                 throw std::runtime_error(std::string("ftruncate temporary volume failed: ") + std::strerror(saved_errno));
             }
-            static_cast<void>(cfs::make_cfs(path_, block_size, label, journal_blocks));
+            {
+                cfs::io::MappedFile image(path_);
+                static_cast<void>(cfs::make_cfs(image.data(), image.size(), block_size, label, journal_blocks));
+                image.sync(0, image.size());
+                image.barrier();
+            }
         }
 
         [[nodiscard]] const std::string & path() const noexcept { return path_; }

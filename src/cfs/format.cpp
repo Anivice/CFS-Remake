@@ -1,7 +1,5 @@
 #include "format.h"
 #include "cfs_format.h"
-#include "mapped_file.h"
-#include "mmap_volume.h"
 #include "volume.h"
 #include "journal.h"
 #include "block_bitmap.h"
@@ -13,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <vector>
 
 
@@ -201,17 +200,36 @@ cfs::Superblock make_head(const uint64_t file_size, const uint64_t block_size, c
 
 #undef gen_info
 
-cfs::FormatReport cfs::make_cfs(const std::string &path_to_block_file, const uint64_t block_size,
+namespace
+{
+    /// Non-owning VolumeStorage over a caller-provided image buffer. The
+    /// formatter writes directly into the caller's bytes; persistence of
+    /// those bytes is the caller's responsibility.
+    class FormatBufferStorage final : public cfs::VolumeStorage
+    {
+        char * data_;
+        uint64_t size_;
+
+    public:
+        FormatBufferStorage(char * data, const uint64_t size) noexcept
+            : data_(data), size_(size) { }
+
+        [[nodiscard]] uint64_t size() const noexcept override { return size_; }
+        [[nodiscard]] char * data() noexcept override { return data_; }
+        void sync(uint64_t, uint64_t) override { }
+    };
+}
+
+cfs::FormatReport cfs::make_cfs(char * buff, const uint64_t size, const uint64_t block_size,
     const std::string & label, const uint64_t requested_journal_blocks)
 {
-    namespace fs = std::filesystem;
-    io::MappedFile file(path_to_block_file);
-    assert_throw(file.size() >= cfs_minimum_size, "Disk too small");
-    ilog("Creating a Cow File System, path=", path_to_block_file, ", size=", file.size(), "\n");
+    assert_throw(buff != nullptr, "Disk buffer must not be null");
+    assert_throw(size >= cfs_minimum_size, "Disk too small");
+    ilog("Creating a Cow File System, size=", size, "\n");
 
     ilog("Calculating CFS info...\n");
     uint64_t actual_journal_blocks = 0;
-    Superblock head = make_head(file.size(), block_size, label, requested_journal_blocks, &actual_journal_blocks);
+    Superblock head = make_head(size, block_size, label, requested_journal_blocks, &actual_journal_blocks);
     const uint64_t payload_blocks = actual_journal_blocks - cfs_journal_header_blocks;
     const uint64_t max_transaction_blocks = payload_blocks * block_size
         / (block_size + sizeof(uint64_t));
@@ -227,7 +245,7 @@ cfs::FormatReport cfs::make_cfs(const std::string &path_to_block_file, const uin
         + head.static_info.block_size * 2), "\n");
 
     auto zero_out = [&](const uint64_t start, const uint64_t end) {
-        std::memset(file.data() + start * head.static_info.block_size, 0, (end - start) * head.static_info.block_size);
+        std::memset(buff + start * head.static_info.block_size, 0, (end - start) * head.static_info.block_size);
     };
     zero_out(0, head.static_info.data_bitmap_backup_end);
     zero_out(head.static_info.journal_start, head.static_info.journal_start + cfs_journal_header_blocks);
@@ -247,34 +265,20 @@ cfs::FormatReport cfs::make_cfs(const std::string &path_to_block_file, const uin
     initial_journal.state = JournalClean;
     seal_journal_header(initial_journal);
     for (uint64_t slot = 0; slot < cfs_journal_header_blocks; ++slot) {
-        std::memcpy(file.data() + (head.static_info.journal_start + slot) * head.static_info.block_size,
+        std::memcpy(buff + (head.static_info.journal_start + slot) * head.static_info.block_size,
             &initial_journal, sizeof(initial_journal));
     }
 
     ilog("Writing header copies to file...");
     for (uint64_t i = 0; i < cfs_header_copies_per_side; ++i) {
-        std::memcpy(file.data() + i * head.static_info.block_size, &head, sizeof(head));
-        std::memcpy(file.data() + (head.static_info.blocks - cfs_header_copies_per_side + i)
+        std::memcpy(buff + i * head.static_info.block_size, &head, sizeof(head));
+        std::memcpy(buff + (head.static_info.blocks - cfs_header_copies_per_side + i)
                 * head.static_info.block_size, &head, sizeof(head));
     }
     ilog("done.\n");
 
-    // The formatter writes the raw image before a Volume exists, so it must
-    // explicitly persist the ranges it changed. Runtime writes go through
-    // Volume's dirty tracking instead.
-    file.sync(0, head.static_info.data_bitmap_backup_end * head.static_info.block_size);
-    file.sync(head.static_info.data_bitmap_backup_end * head.static_info.block_size,
-              (head.static_info.journal_end - head.static_info.data_bitmap_backup_end) * head.static_info.block_size);
-    file.sync(head.static_info.journal_start * head.static_info.block_size,
-              cfs_journal_header_blocks * head.static_info.block_size);
-    file.sync((head.static_info.journal_end - 1) * head.static_info.block_size,
-              head.static_info.block_size);
-    file.sync((head.static_info.blocks - cfs_header_copies_per_side) * head.static_info.block_size,
-              cfs_header_copies_per_side * head.static_info.block_size);
-    file.close();
-
     ilog("Set up root and bitmap..");
-    cfs::MmapVolume disk_file(path_to_block_file);
+    cfs::Volume disk_file(std::make_unique<FormatBufferStorage>(buff, size));
     cfs::BlockAttributeTable::initialize_checksum_seals(disk_file);
     cfs::Journal journal(&disk_file);
     cfs::MirroredBlockBitmap raid1_bitmap(&disk_file, &journal);
