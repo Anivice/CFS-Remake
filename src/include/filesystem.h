@@ -45,6 +45,9 @@ namespace cfs
         [[nodiscard]] Volume & volume() noexcept { return *cfs_basic_filesystem_; }
         [[nodiscard]] const Volume & volume() const noexcept { return *cfs_basic_filesystem_; }
 
+        /// True after a block checksum mismatch; all normal operations return -EIO.
+        [[nodiscard]] bool is_corrupted() const noexcept { return cfs_basic_filesystem_->is_corrupted(); }
+
     private:
         static std::unique_ptr<Volume> checked_volume(std::unique_ptr<Volume> volume)
         {

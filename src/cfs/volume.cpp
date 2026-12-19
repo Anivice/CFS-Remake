@@ -239,6 +239,19 @@ char * cfs::Volume::block_address(const uint64_t index) noexcept
     return storage_->data() + index * static_info_.block_size;
 }
 
+void cfs::Volume::report_silent_corruption(
+    const uint64_t block, const uint32_t stored_checksum, const uint32_t actual_checksum)
+{
+    if (!corrupted_) {
+        corrupted_ = true;
+        wlog("WARNING: silent block corruption detected: block ", block,
+            " checksum mismatch (stored ", stored_checksum, ", computed ", actual_checksum,
+            "); filesystem is poisoned, all reads and writes return EIO until remount.\n");
+    }
+    throw error::silent_block_corruption(
+        "block ", block, " checksum mismatch while filesystem is poisoned");
+}
+
 void cfs::Volume::mark_dirty(const uint64_t index)
 {
     cfs_assert_simple(index < static_info_.blocks);
@@ -247,6 +260,9 @@ void cfs::Volume::mark_dirty(const uint64_t index)
 
 void cfs::Volume::sync()
 {
+    if (corrupted_) {
+        throw std::runtime_error("filesystem has silent block corruption; remount required");
+    }
     if (sync_poisoned_) {
         throw std::runtime_error("volume has an unresolved write error; remount to recover");
     }
@@ -279,6 +295,7 @@ void cfs::Volume::sync()
 cfs::Volume::BlockLock cfs::Volume::lock(const uint64_t index)
 {
     cfs_assert_simple(index < static_info_.blocks);
+    if (corrupted_) throw error::silent_block_corruption("filesystem is poisoned by block corruption");
     return { this, block_address(index), index, static_info_.block_size };
 }
 
@@ -289,7 +306,7 @@ cfs::Volume::BlockLock cfs::Volume::root_guard()
 
 cfs::Volume::~Volume() noexcept
 {
-    if (sync_poisoned_) return;
+    if (sync_poisoned_ || corrupted_) return;
     try {
         sync();
     } catch (std::exception & e) {

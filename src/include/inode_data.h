@@ -18,6 +18,7 @@ namespace cfs
     class InodeData : protected InodeLayout
     {
         std::vector < uint8_t > before_;
+        bool inode_checksum_unsealed_ = false;
 
     protected:
         Volume::BlockLock inode_effective_lock_;
@@ -52,6 +53,7 @@ namespace cfs
             InodeData * parent_;
             std::vector < uint8_t > before_;
             const uint64_t index_;
+            bool checksum_unsealed_ = false;
 
         public:
             const Volume::BlockLock * operator->() const { return &lock_; }
@@ -151,9 +153,18 @@ namespace cfs
         /// @return size written
         uint64_t write_unblocked(const char * data, uint64_t size, uint64_t offset, bool hole_write = false);
 
-        /// Mark the inode metadata block as modified.  The BlockLock for this
-        /// block is held for the whole lifetime of InodeData.
-        void mark_inode_dirty() noexcept { inode_effective_lock_.mark_dirty(); }
+        /// Mark the inode metadata block as modified and refresh its checksum
+        /// before returning to the caller. The checksum must be part of the
+        /// same WAL transaction as the metadata, not deferred to a destructor
+        /// that may run after the operation already committed.
+        void mark_inode_dirty()
+        {
+            inode_effective_lock_.mark_dirty();
+            block_attribute_->set<BlockChecksumField>(block_index_,
+                utils::arithmetic::hash22(
+                    reinterpret_cast<const uint8_t *>(inode_effective_lock_.data()),
+                    inode_effective_lock_.size()));
+        }
 
     public:
         /// Create a low level inode service routine

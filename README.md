@@ -86,6 +86,21 @@ does. `MemoryVolume` keeps the same interface with an in-memory byte vector and
 a no-op sync/barrier. The formatter writes raw ranges explicitly before a Volume
 exists.
 
+### Checksum verification and EIO poison
+
+Every data, pointer and inode block reached through `InodeData` is checked
+against its attribute-table `block_checksum` before the bytes are used. Fresh
+allocations start with checksum zero ("unsealed"); their first page access
+seals the current bytes. All checksums are refreshed before the enclosing WAL
+commit, so committed metadata and its checksum are one transaction.
+
+A mismatch emits a warning once, latches volume-wide corruption state, and
+throws. All normal `FileSystem` operations from then on return `-EIO` for every
+thread, including reads and writes of otherwise unaffected files. The poisoned
+volume skips journal commits and dirty-block sync in its destructors; remount
+is required. The FUSE `statfs` callback also returns `-EIO`. The 22-bit
+checksum detects accidental/silent damage; it is not a cryptographic MAC.
+
 ### Locking and FUSE threads
 
 Public `FileSystem` operations take a stable root gate (a reserved BlockLockTable
@@ -127,13 +142,15 @@ cmake --build build-tests
 ctest --test-dir build-tests --output-on-failure
 ```
 
-Tests are self-contained (no external test framework). The seven suites cover:
+Tests are self-contained (no external test framework). The eight suites cover:
 `cfs_volume_tests` (memory/mmap storage, block-scoped sync, failed-sync retry and
 persistence through a recording storage); `cfs_snapshot_tests` (multiple
 generations, rollback, offline deletion, ownership/status repair on an 8 MiB
 contiguous memory volume); `cfs_wal_tests` (WAL ordering, a crash injected before
 and after every durability boundary, header/payload corruption, idempotent mount
 replay, capacity rejection and a filesystem-level interrupted checkpoint);
+`cfs_corruption_tests` (silent data/inode checksum damage, the warning latch,
+EIO for all later readers/writers and clean remount);
 `cfs_core_tests` (bitmaps, block attributes, allocator, block locks, formatting,
 banked header ping-pong and fallback); `cfs_inode_tests` (inode data I/O, resize
 and multi-level trees); `cfs_filesystem_tests` (public API, snapshots, reopen and

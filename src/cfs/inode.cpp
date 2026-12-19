@@ -593,9 +593,8 @@ void cfs::Directory::snapshot(const std::string &name)
             const uint64_t in_block = position % block_size;
             const uint64_t chunk = std::min<uint64_t>(bytes - done, block_size - in_block);
             cfs_assert_simple(data_index < level3.size());
-            const auto block = inode_construct_info_.parent_fs_governor->lock(
-                level3[data_index] + static_info_->data_table_start);
-            std::memcpy(block.mutable_data() + in_block,
+            const auto block = snapshot_data.lock_page(level3[data_index]);
+            std::memcpy(block->mutable_data() + in_block,
                 static_cast<const char *>(source) + done, chunk);
             done += chunk;
         }

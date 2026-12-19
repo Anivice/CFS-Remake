@@ -88,7 +88,7 @@ namespace cfs
     Journal::~Journal()
     {
         try {
-            if (parent_ != nullptr && !parent_->sync_poisoned_) {
+            if (parent_ != nullptr && !parent_->sync_poisoned_ && !parent_->is_corrupted()) {
                 commit();
             }
         } catch (std::exception & e) {
@@ -182,6 +182,9 @@ namespace cfs
 
     uint64_t Journal::commit()
     {
+        if (parent_->is_corrupted()) {
+            throw std::runtime_error("filesystem has silent block corruption; remount required");
+        }
         if (parent_->sync_poisoned_) {
             throw std::runtime_error("volume has an unresolved write error; remount to recover");
         }

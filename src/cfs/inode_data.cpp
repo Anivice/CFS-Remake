@@ -20,11 +20,23 @@ cfs::InodeData::PageLock::PageLock(const uint64_t index, Volume *fs,
 {
     before_.resize(lock_.size());
     std::memcpy(before_.data(), lock_.data(), lock_.size());
+
+    // A zero checksum is the formatter/allocator's "not sealed yet" state.
+    // Every other block is verified before its bytes may be read or copied.
+    const uint32_t stored = parent_->block_attribute_->get<BlockChecksumField>(index_);
+    if (stored == 0) {
+        checksum_unsealed_ = true;
+    } else {
+        const uint32_t actual = utils::arithmetic::hash22(
+            reinterpret_cast<const uint8_t *>(lock_.data()), lock_.size());
+        if (stored != actual) fs->report_silent_corruption(index_, stored, actual);
+    }
 }
 
 cfs::InodeData::PageLock::~PageLock()
 {
-    if (!!std::memcpy(before_.data(), lock_.data(), lock_.size()))
+    const bool changed = std::memcmp(before_.data(), lock_.data(), lock_.size()) != 0;
+    if (changed || checksum_unsealed_)
     {
         parent_->block_attribute_->set<BlockChecksumField>(index_,
             utils::arithmetic::hash22(reinterpret_cast<const uint8_t *>(lock_.data()), lock_.size())
@@ -304,6 +316,16 @@ cfs::InodeData::InodeData(
     block_size_(parent_fs_governor->static_info_.block_size),
     block_index_(index)
 {
+    const uint32_t stored = block_attribute_->get<BlockChecksumField>(block_index_);
+    if (stored == 0) {
+        inode_checksum_unsealed_ = true;
+    } else {
+        const uint32_t actual = utils::arithmetic::hash22(
+            reinterpret_cast<const uint8_t *>(inode_effective_lock_.data()), inode_effective_lock_.size());
+        if (stored != actual) {
+            parent_fs_governor_->report_silent_corruption(block_index_, stored, actual);
+        }
+    }
     convert(const_cast<char *>(inode_effective_lock_.data()), parent_fs_governor->static_info_.block_size);
     before_.resize(inode_effective_lock_.size());
     std::memcpy(before_.data(), inode_effective_lock_.data(), inode_effective_lock_.size());
@@ -311,7 +333,8 @@ cfs::InodeData::InodeData(
 
 cfs::InodeData::~InodeData()
 {
-    if (!!std::memcpy(before_.data(), inode_effective_lock_.data(), inode_effective_lock_.size())) {
+    const bool changed = std::memcmp(before_.data(), inode_effective_lock_.data(), inode_effective_lock_.size()) != 0;
+    if (changed || inode_checksum_unsealed_) {
         block_attribute_->set<BlockChecksumField>(block_index_,
             utils::arithmetic::hash22(reinterpret_cast<const uint8_t *>(inode_effective_lock_.data()), inode_effective_lock_.size())
         );

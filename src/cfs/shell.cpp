@@ -204,6 +204,13 @@ namespace cfs
                 const uint32_t checksum = cfs::utils::arithmetic::hash22(reinterpret_cast<const uint8_t *>(pg.data()), pg.size());
                 if (const auto comp = fs_.block_attribute_.get<BlockChecksumField>(i); comp != checksum) {
                     putc(2);
+                    bad_blocks.push_back(i);
+                    try {
+                        fs_.cfs_basic_filesystem_->report_silent_corruption(i, comp, checksum);
+                    } catch (const cfs::error::silent_block_corruption &) {
+                        // The warning and volume-wide EIO poison are already latched.
+                    }
+                    break;
                 } else {
                     putc(1);
                 }

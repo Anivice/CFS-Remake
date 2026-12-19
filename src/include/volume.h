@@ -20,6 +20,7 @@ make_simple_error_class(cannot_even_read_cfs_header_in_that_small_tiny_file)
 make_simple_error_class(not_even_a_cfs_filesystem)
 make_simple_error_class(filesystem_head_corrupt_and_unable_to_recover)
 make_simple_error_class(invalid_argument)
+make_simple_error_class(silent_block_corruption)
 
 namespace cfs
 {
@@ -70,11 +71,21 @@ namespace cfs
         std::set<uint64_t> dirty_blocks_;
         Journal * journal_ = nullptr;
         bool sync_poisoned_ = false;
+        bool corrupted_ = false;
 
         /// Return the address of one block in the storage mapping.
         [[nodiscard]] char * block_address(uint64_t index) noexcept;
 
     public:
+        /// True after a block checksum mismatch poisoned this mounted volume.
+        /// All FileSystem reads and writes then return -EIO until remount.
+        [[nodiscard]] bool is_corrupted() const noexcept { return corrupted_; }
+
+        /// Record a silent block checksum mismatch, warn once, and latch the
+        /// volume-wide EIO poison. This function always throws.
+        [[noreturn]] void report_silent_corruption(
+            uint64_t block, uint32_t stored_checksum, uint32_t actual_checksum);
+
         /// Mark one block as modified. The next sync() checkpoints it through
         /// the write-ahead log when a Journal is attached.
         void mark_dirty(uint64_t index);

@@ -123,6 +123,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -137,6 +138,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             auto [child, parents]
@@ -160,6 +162,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -207,6 +210,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -228,6 +232,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -249,6 +254,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -294,6 +300,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto root = make_root_inode();
             cfs_basic_filesystem_->sync();
@@ -306,6 +313,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -331,6 +339,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -344,6 +353,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -357,6 +367,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -382,6 +393,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -402,6 +414,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -443,6 +456,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -499,6 +513,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -520,6 +535,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto target_vpath = path::split(target);
             if (target_vpath.empty()) {
@@ -565,6 +581,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             if (name.empty() || name == "." || name == ".." ||
                 name.find('/') != std::string::npos || name.find('\0') != std::string::npos) {
@@ -583,6 +600,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto root = make_root_inode();
             const auto entries = root->ls();
@@ -600,6 +618,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto source_vpath = path::split(path);
             auto target_vpath = path::split(new_path);
@@ -693,6 +712,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -744,6 +764,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parents]
@@ -763,6 +784,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
+        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -805,30 +827,37 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        auto root = make_root_inode(); // serialise accounting against mutations
-        const uint64_t count = cfs_basic_filesystem_->static_info_.data_table_end
-            - cfs_basic_filesystem_->static_info_.data_table_start;
-        uint64_t used = 0;
-        for (uint64_t i = 0; i < count; ++i) {
-            if (block_manager_.is_allocated(i)
-                && block_attribute_.get<BlockTypeField>(i) != BlockType::CowRedundancy) {
-                ++used;
+        try {
+            // statfs has no errno return channel here; return zeroed statistics
+            // on a poisoned volume (FUSE's statfs wrapper returns -EIO).
+            if (cfs_basic_filesystem_->is_corrupted()) return {};
+            auto root = make_root_inode();
+            const uint64_t count = cfs_basic_filesystem_->static_info_.data_table_end
+                - cfs_basic_filesystem_->static_info_.data_table_start;
+            uint64_t used = 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                if (block_manager_.is_allocated(i)
+                    && block_attribute_.get<BlockTypeField>(i) != BlockType::CowRedundancy) {
+                    ++used;
+                }
             }
+            struct statvfs status{};
+            status.f_bsize = cfs_basic_filesystem_->static_info_.block_size;
+            status.f_frsize = cfs_basic_filesystem_->static_info_.block_size;
+            status.f_blocks = count;
+            status.f_bfree = count - used;
+            status.f_bavail = count - used;
+            status.f_files = 0;
+            status.f_ffree = 0;
+            status.f_favail = 0;
+            status.f_fsid = 0;
+            status.f_flag = 0;
+            status.f_namemax = 255;
+            status.f_type = 0x65735546; // FUSE
+            dlog("Used blocks=", used, ", all blocks=", status.f_blocks, "\n");
+            return status;
+        } catch (...) {
+            return {};
         }
-        struct statvfs status{};
-        status.f_bsize = cfs_basic_filesystem_->static_info_.block_size;
-        status.f_frsize = cfs_basic_filesystem_->static_info_.block_size;
-        status.f_blocks = count;
-        status.f_bfree = count - used;
-        status.f_bavail = count - used;
-        status.f_files = 0;
-        status.f_ffree = 0;
-        status.f_favail = 0;
-        status.f_fsid = 0;
-        status.f_flag = 0;
-        status.f_namemax = 255;
-        status.f_type = 0x65735546; // FUSE
-        dlog("Used blocks=", used, ", all blocks=", status.f_blocks, "\n");
-        return status;
     }
 } // namespace cfs
