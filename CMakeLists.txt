@@ -137,6 +137,8 @@ add_library(cfs_core STATIC
         src/misc/execute.cpp                    src/include/execute.h
         src/misc/logger.cpp                     src/include/logger.h
         src/cfs/mapped_file.cpp                 src/include/mapped_file.h
+        src/cfs/memory_volume.cpp               src/include/memory_volume.h
+        src/cfs/mmap_volume.cpp                 src/include/mmap_volume.h
         src/cfs/bitmap.cpp                      src/include/bitmap.h
         src/cfs/path.cpp                        src/include/path.h
         src/cfs/block_bitmap.cpp                src/include/block_bitmap.h
@@ -144,6 +146,7 @@ add_library(cfs_core STATIC
         src/cfs/block_attribute_table.cpp       src/include/block_attribute_table.h
         src/cfs/block_allocator.cpp             src/include/block_allocator.h
         src/cfs/volume.cpp                      src/include/volume.h
+        src/include/volume_storage.h
         src/cfs/format.cpp                      src/include/format.h
         src/cfs/inode_data.cpp                  src/include/inode_data.h
         src/cfs/inode.cpp                       src/include/inode.h

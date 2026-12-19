@@ -242,7 +242,7 @@ namespace cfs
                                                              .block_checksum = 0
                                                          });
             const auto new_lock = inode_construct_info_.parent_fs_governor->lock(new_index + static_info_->data_table_start);
-            std::memset(new_lock.data(), 0, new_lock.size());
+            std::memset(new_lock.mutable_data(), 0, new_lock.size());
             const auto now = utils::get_timespec();
             struct stat inode_stat{};
             if constexpr (std::is_same_v<InodeType, Directory>)
@@ -297,7 +297,7 @@ namespace cfs
                     .st_ctim = now,
                 };
             }
-            std::memcpy(new_lock.data(), &inode_stat, sizeof(inode_stat)); // new inode struct stat
+            std::memcpy(new_lock.mutable_data(), &inode_stat, sizeof(inode_stat)); // new inode struct stat
         }
 
         this->dentry_map_.emplace(name, new_index);

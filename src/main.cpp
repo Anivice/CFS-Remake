@@ -9,6 +9,7 @@
 #include "routes.h"
 #include "version.h"
 #include "filesystem.h"
+#include "mmap_volume.h"
 #include "shell.h"
 
 namespace utils = cfs::utils;
@@ -108,7 +109,7 @@ int main(int argc, char** argv)
 
         if (parsed.contains("path"))
         {
-            cfs::FileSystem fs(parsed["path"]);
+            cfs::FileSystem fs(std::make_unique<cfs::MmapVolume>(parsed["path"]));
 #ifdef CFS_COMMAND_UTILITY
             cfs::Shell shell(fs);
             if (!parsed.contains('c')) {

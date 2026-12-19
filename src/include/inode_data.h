@@ -153,6 +153,10 @@ namespace cfs
         /// @return size written
         uint64_t write_unblocked(const char * data, uint64_t size, uint64_t offset, bool hole_write = false);
 
+        /// Mark the inode metadata block as modified.  The BlockLock for this
+        /// block is held for the whole lifetime of InodeData.
+        void mark_inode_dirty() noexcept { inode_effective_lock_.mark_dirty(); }
+
     public:
         /// Create a low level inode service routine
         /// @param index Inode index

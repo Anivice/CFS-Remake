@@ -19,7 +19,7 @@ namespace
         const uint64_t index = stack.allocator.allocate();
         stack.attributes.set<BlockTypeField>(index, BlockType::IndexNode);
         auto guard = stack.volume.lock(index + stack.volume.static_info_.data_table_start);
-        std::memset(guard.data(), 0, guard.size());
+        std::memset(guard.mutable_data(), 0, guard.size());
         cfs::stat metadata{};
         metadata.st_ino = index;
         metadata.st_mode = S_IFREG | 0644;
@@ -27,7 +27,7 @@ namespace
         metadata.st_uid = getuid();
         metadata.st_gid = getgid();
         metadata.st_blksize = static_cast<decltype(metadata.st_blksize)>(block_size);
-        std::memcpy(guard.data(), &metadata, sizeof(metadata));
+        std::memcpy(guard.mutable_data(), &metadata, sizeof(metadata));
         return index;
     }
 

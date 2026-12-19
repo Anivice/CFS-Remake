@@ -52,6 +52,9 @@ void cfs::Volume::HeaderAccessor::set(const Superblock::RuntimeInfo & info)
     // then, we load in
     fs_head->runtime_info = info;
     fs_end->runtime_info = info;
+
+    parent_->mark_dirty(0);
+    parent_->mark_dirty(tailing_header_blk_id_);
 }
 
 cfs::Superblock cfs::Volume::HeaderAccessor::get_info()
@@ -97,16 +100,19 @@ void cfs::Volume::BlockLockTable::unlock(const uint64_t index)
     cv.notify_all();
 }
 
-cfs::Volume::Volume(const std::string &path_to_block_file) : static_info_({})
+cfs::Volume::Volume(std::unique_ptr<VolumeStorage> storage)
+    : storage_(std::move(storage)), static_info_({})
 {
+    if (!storage_) {
+        throw error::invalid_argument("Volume storage must not be null");
+    }
     global_control_flags.store({});
-    file_.open(path_to_block_file);
-    if (file_.size() < sizeof(Superblock)) {
+    if (storage_->size() < sizeof(Superblock)) {
         throw error::cannot_even_read_cfs_header_in_that_small_tiny_file();
     }
     // get basic info
-    auto * header_temp = (Superblock *)file_.data();
-    auto * header_temp_tail = (Superblock *)(file_.data() + file_.size() - sizeof(Superblock));
+    auto * header_temp = (Superblock *)storage_->data();
+    auto * header_temp_tail = (Superblock *)(storage_->data() + storage_->size() - sizeof(Superblock));
     if (header_temp->magic != cfs_magic_number) {
         throw error::not_even_a_cfs_filesystem();
     }
@@ -206,18 +212,52 @@ cfs::Volume::Volume(const std::string &path_to_block_file) : static_info_({})
     *const_cast<uint64_t *>(&bitlocker_.blocks_) = static_info_.blocks;
     bitlocker_.init();
 
+    // Header recovery and the runtime_info update above wrote both copies.
+    mark_dirty(0);
+    mark_dirty(static_info_.blocks - 1);
+
     decltype(Superblock::RuntimeInfo::flags) flags = { .clean = 0 };
     static_assert(sizeof(flags) == sizeof(uint64_t));
     header.set_info<cfs::RuntimeFlagsField>(*reinterpret_cast<uint64_t *>(&flags));
     header.set_info<MountTimestampField>(utils::get_timestamp());
 }
 
+char * cfs::Volume::block_address(const uint64_t index) noexcept
+{
+    return storage_->data() + index * static_info_.block_size;
+}
+
+void cfs::Volume::mark_dirty(const uint64_t index)
+{
+    cfs_assert_simple(index < static_info_.blocks);
+    std::lock_guard lock(dirty_mutex_);
+    dirty_blocks_.insert(index);
+}
+
+void cfs::Volume::sync()
+{
+    std::set<uint64_t> blocks;
+    {
+        std::lock_guard lock(dirty_mutex_);
+        blocks.swap(dirty_blocks_);
+    }
+
+    auto next = blocks.begin();
+    try {
+        for (; next != blocks.end(); ++next) {
+            storage_->sync(*next * static_info_.block_size, static_info_.block_size);
+        }
+    } catch (...) {
+        std::lock_guard lock(dirty_mutex_);
+        dirty_blocks_.insert(next, blocks.end());
+        throw;
+    }
+}
+
 cfs::Volume::BlockLock cfs::Volume::lock(const uint64_t index)
 {
     cfs_assert_simple(index < static_info_.blocks);
-    return { &this->bitlocker_,
-        this->file_.data() + index * static_info_.block_size,
-        index, static_info_.block_size };
+    return { this, block_address(index), index, static_info_.block_size };
 }
 
 cfs::Volume::~Volume() noexcept
@@ -226,7 +266,7 @@ cfs::Volume::~Volume() noexcept
         decltype(Superblock::RuntimeInfo::flags) flags = { .clean = 1 };
         static_assert(sizeof(flags) == sizeof(uint64_t));
         header.set_info<cfs::RuntimeFlagsField>(*reinterpret_cast<uint64_t *>(&flags));
-        file_.sync();
+        sync();
     } catch (std::exception & e) {
         elog(e.what(), "\n");
     }

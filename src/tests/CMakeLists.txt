@@ -1,9 +1,10 @@
+add_executable(cfs_volume_tests      volume_tests.cpp)
 add_executable(cfs_core_tests        core_tests.cpp)
 add_executable(cfs_inode_tests       inode_tests.cpp)
 add_executable(cfs_filesystem_tests  filesystem_tests.cpp)
 add_executable(cfs_command_tests     command_tests.cpp)
 
-foreach (target cfs_core_tests cfs_inode_tests cfs_filesystem_tests cfs_command_tests)
+foreach (target cfs_volume_tests cfs_core_tests cfs_inode_tests cfs_filesystem_tests cfs_command_tests)
     target_link_libraries(${target} PRIVATE cfs_core cfs_cli)
     cfs_apply_sanitizer(${target})
     add_test(NAME ${target} COMMAND ${target})

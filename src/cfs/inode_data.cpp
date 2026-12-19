@@ -27,7 +27,7 @@ cfs::InodeData::PageLock::~PageLock()
     if (!!std::memcpy(before_.data(), lock_.data(), lock_.size()))
     {
         parent_->block_attribute_->set<BlockChecksumField>(index_,
-            utils::arithmetic::hash5(reinterpret_cast<uint8_t *>(lock_.data()), lock_.size())
+            utils::arithmetic::hash5(reinterpret_cast<const uint8_t *>(lock_.data()), lock_.size())
         );
     }
 }
@@ -55,7 +55,7 @@ uint64_t cfs::InodeData::copy_on_write(const uint64_t index, const bool linker)
     CFS_TRANSACTION(journal_, success, GlobalTransaction_CreateRedundancy, index, new_block);
     const auto new_ = lock_page(new_block, linker);
     const auto old_ = lock_page(index, linker);
-    std::memcpy(new_->data(), old_->data(), block_size_);
+    std::memcpy(new_->mutable_data(), old_->data(), block_size_);
 
     block_attribute_->move<BlockTypeField, BlockTypeCowField>(index); // move block type in old one to cow backup
     success = true;
@@ -236,7 +236,7 @@ void cfs::InodeData::commit_from_linearized_block(AllocationMap descriptor)
                 }
                 {
                     const auto parent_blk_lock = lock_page(new_parent, true);
-                    std::memcpy(parent_blk_lock->data(), block_data.data(), block_data.size() * sizeof(uint64_t));
+                    std::memcpy(parent_blk_lock->mutable_data(), block_data.data(), block_data.size() * sizeof(uint64_t));
                 }
                 if (new_parent != parent_blk)
                 {
@@ -279,6 +279,9 @@ void cfs::InodeData::commit_from_linearized_block(AllocationMap descriptor)
         std::ranges::for_each(descriptor.level1_pointers, [&](const std::pair<uint64_t, bool> & relc) {
             this->level1_indexes[offset++] = relc.first;
         });
+        if (!descriptor.level1_pointers.empty()) {
+            mark_inode_dirty();
+        }
     }
 }
 
@@ -293,6 +296,7 @@ void cfs::InodeData::resize_unblocked(const uint64_t new_size)
     const auto descriptor = size_to_linearized_block_descriptor(new_size);
     commit_from_block_descriptor(descriptor);
     this->metadata->st_size = static_cast<decltype(this->metadata->st_size)>(new_size);
+    mark_inode_dirty();
 }
 
 cfs::InodeData::InodeData(
@@ -310,7 +314,7 @@ cfs::InodeData::InodeData(
     block_size_(parent_fs_governor->static_info_.block_size),
     block_index_(index)
 {
-    convert(inode_effective_lock_.data(), parent_fs_governor->static_info_.block_size);
+    convert(const_cast<char *>(inode_effective_lock_.data()), parent_fs_governor->static_info_.block_size);
     before_.resize(inode_effective_lock_.size());
     std::memcpy(before_.data(), inode_effective_lock_.data(), inode_effective_lock_.size());
 }
@@ -320,7 +324,7 @@ cfs::InodeData::~InodeData()
     std::lock_guard<std::mutex> lock(mutex_);
     if (!!std::memcpy(before_.data(), inode_effective_lock_.data(), inode_effective_lock_.size())) {
         block_attribute_->set<BlockChecksumField>(block_index_,
-            utils::arithmetic::hash5(reinterpret_cast<uint8_t *>(inode_effective_lock_.data()), inode_effective_lock_.size())
+            utils::arithmetic::hash5(reinterpret_cast<const uint8_t *>(inode_effective_lock_.data()), inode_effective_lock_.size())
         );
     }
 }
@@ -416,7 +420,7 @@ uint64_t cfs::InodeData::write_unblocked(const char *data, const uint64_t size, 
         }
 
         const auto lock = lock_page(new_blk);
-        copy_to_buffer(lock->data() + w_off, w_size);
+        copy_to_buffer(lock->mutable_data() + w_off, w_size);
         if (new_blk != index)
         {
             if (block_attribute_->get<BlockStatusField>(index) == BlockStatus::Available) {
@@ -490,18 +494,21 @@ void cfs::InodeData::chdev(const dev_t dev)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     this->metadata->st_dev = dev;
+    mark_inode_dirty();
 }
 
 void cfs::InodeData::chrdev(const dev_t dev)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     this->metadata->st_rdev = dev;
+    mark_inode_dirty();
 }
 
 void cfs::InodeData::chmod(const mode_t mode)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     this->metadata->st_mode = mode;
+    mark_inode_dirty();
 }
 
 void cfs::InodeData::chown(const uid_t uid, const gid_t gid)
@@ -509,24 +516,28 @@ void cfs::InodeData::chown(const uid_t uid, const gid_t gid)
     std::lock_guard<std::mutex> lock(mutex_);
     this->metadata->st_uid = uid;
     this->metadata->st_gid = gid;
+    mark_inode_dirty();
 }
 
 void cfs::InodeData::set_atime(const timespec st_atim)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     this->metadata->st_atim = st_atim;
+    mark_inode_dirty();
 }
 
 void cfs::InodeData::set_ctime(const timespec st_ctim)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     this->metadata->st_ctim = st_ctim;
+    mark_inode_dirty();
 }
 
 void cfs::InodeData::set_mtime(const timespec st_mtim)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     this->metadata->st_mtim = st_mtim;
+    mark_inode_dirty();
 }
 
 cfs::stat cfs::InodeData::get_stat()

@@ -1,5 +1,7 @@
 #include "format.h"
 #include "cfs_format.h"
+#include "mapped_file.h"
+#include "mmap_volume.h"
 #include "volume.h"
 #include "journal.h"
 #include "block_bitmap.h"
@@ -199,10 +201,20 @@ void cfs::make_cfs(const std::string &path_to_block_file, const uint64_t block_s
     std::memcpy(file.data(), &head, sizeof(head)); // head
     std::memcpy(file.data() + file.size() - sizeof(head), &head, sizeof(head)); // tail
     ilog("done.\n");
+
+    // The formatter writes the raw image before a Volume exists, so it must
+    // explicitly persist the ranges it changed. Runtime writes go through
+    // Volume's dirty tracking instead.
+    file.sync(0, head.static_info.data_bitmap_backup_end * head.static_info.block_size);
+    file.sync(head.static_info.journal_start * head.static_info.block_size,
+              head.static_info.block_size);
+    file.sync((head.static_info.journal_end - 1) * head.static_info.block_size,
+              head.static_info.block_size);
+    file.sync(file.size() - sizeof(head), sizeof(head));
     file.close();
 
     ilog("Set up root and bitmap..");
-    cfs::Volume disk_file(path_to_block_file);
+    cfs::MmapVolume disk_file(path_to_block_file);
     cfs::Journal journal(&disk_file);
     cfs::MirroredBlockBitmap raid1_bitmap(&disk_file, &journal);
     cfs::BlockAttributeTable attribute(&disk_file, &journal);
@@ -224,7 +236,7 @@ void cfs::make_cfs(const std::string &path_to_block_file, const uint64_t block_s
         .st_mtim = now,
         .st_ctim = now,
     };
-    std::memcpy(root.data(), &root_stat, sizeof(root_stat));
+    std::memcpy(root.mutable_data(), &root_stat, sizeof(root_stat));
     attribute.clear(0,
     {
         .block_status = BlockStatus::Available,
@@ -232,7 +244,7 @@ void cfs::make_cfs(const std::string &path_to_block_file, const uint64_t block_s
         .block_type_cow = 0,
         .allocation_oom_scan_per_refresh_count = 0,
         .index_node_referencing_number = 1,
-        .block_checksum = utils::arithmetic::hash5(reinterpret_cast<uint8_t *>(root.data()), root.size()),
+        .block_checksum = utils::arithmetic::hash5(reinterpret_cast<const uint8_t *>(root.data()), root.size()),
     });
     ilog("done.\n");
     ilog("CFS format complete\n");

@@ -15,6 +15,7 @@
 #include "block_bitmap.h"
 #include "format.h"
 #include "journal.h"
+#include "mmap_volume.h"
 #include "volume.h"
 
 namespace cfs::test
@@ -79,7 +80,7 @@ namespace cfs::test
     /// The usual stack of low-level volume services, wired together in dependency order.
     struct VolumeStack
     {
-        cfs::Volume volume;
+        cfs::MmapVolume volume;
         cfs::Journal journal;
         cfs::MirroredBlockBitmap bitmap;
         cfs::BlockAttributeTable attributes;

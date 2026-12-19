@@ -4,6 +4,7 @@
 #ifdef CFS_COMPILE_FUSE
 # include "args.h"
 # include "filesystem.h"
+# include "mmap_volume.h"
 # include "version.h"
 # define FUSE_USE_VERSION 317
 # include <fuse.h>
@@ -362,7 +363,7 @@ int mount_main(int argc, char **argv)
         const int d_fuse_argc = static_cast<int>(fuse_args.size()) + 1;
         char ** d_fuse_argv = fuse_argv.get();
 
-        cfs_entity_ptr = std::make_unique<cfs::FileSystem>(parsed.at("path"));
+        cfs_entity_ptr = std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MmapVolume>(parsed.at("path")));
         if (parsed.contains("nocow")) cfs_entity_ptr->set_nocow();
         return fuse_redirect(d_fuse_argc, d_fuse_argv);
     }

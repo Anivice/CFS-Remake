@@ -46,16 +46,26 @@ namespace cfs::io
     {
         if (data_ != MAP_FAILED)
         {
-            sync();
             cfs_assert_simple(::munmap(data_, size_) == 0);
             ::close(fd);
             data_ = MAP_FAILED;
         }
     }
 
-    void MappedFile::sync()
+    void MappedFile::sync(const std::uint64_t offset, const std::uint64_t length)
     {
-        cfs_assert_simple(msync(data_, size_, MS_SYNC) == 0);
-        cfs_assert_simple(fsync(fd) == 0);
+        cfs_assert_simple(offset <= size_ && length <= size_ - offset);
+
+        if (length == 0) {
+            return;
+        }
+
+        const auto page_size = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+        const auto page_mask = page_size - 1;
+        const std::uint64_t begin = offset & ~page_mask;
+        const std::uint64_t aligned_end = (offset + length + page_mask) & ~page_mask;
+        const std::uint64_t end = aligned_end < size_ ? aligned_end : size_;
+
+        cfs_assert_simple(::msync(static_cast<char *>(data_) + begin, end - begin, MS_SYNC) == 0);
     }
 }

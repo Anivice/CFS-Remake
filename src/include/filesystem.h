@@ -2,6 +2,8 @@
 #define CFS_FILESYSTEM_H
 
 #include "utils.h"
+#include <memory>
+#include <utility>
 #include <vector>
 #include <string>
 #include "block_allocator.h"
@@ -19,24 +21,38 @@ namespace cfs
         friend class Shell;
 
     private:
-        Volume cfs_basic_filesystem_;
+        std::unique_ptr<Volume> cfs_basic_filesystem_;
         Journal journaling_;
         MirroredBlockBitmap mirrored_bitmap_;
         BlockAttributeTable block_attribute_;
         BlockAllocator block_manager_;
 
     public:
-        void set_nocow() { cfs_basic_filesystem_.global_control_flags.store({ .no_pointer_and_storage_cow = 1 }); }
+        void set_nocow() { cfs_basic_filesystem_->global_control_flags.store({ .no_pointer_and_storage_cow = 1 }); }
 
-        explicit FileSystem(const std::string & path) :
-            cfs_basic_filesystem_(path),
-            journaling_(&cfs_basic_filesystem_),
-            mirrored_bitmap_(&cfs_basic_filesystem_, &journaling_),
-            block_attribute_(&cfs_basic_filesystem_, &journaling_),
-            block_manager_(&mirrored_bitmap_, &cfs_basic_filesystem_.header, &block_attribute_, &journaling_)
+        /// Build the file system on an already initialized Volume. Ownership of
+        /// the Volume is transferred to the FileSystem; the concrete storage is
+        /// chosen by the caller (memory, mmap or a custom VolumeStorage).
+        explicit FileSystem(std::unique_ptr<Volume> volume) :
+            cfs_basic_filesystem_(checked_volume(std::move(volume))),
+            journaling_(cfs_basic_filesystem_.get()),
+            mirrored_bitmap_(cfs_basic_filesystem_.get(), &journaling_),
+            block_attribute_(cfs_basic_filesystem_.get(), &journaling_),
+            block_manager_(&mirrored_bitmap_, &cfs_basic_filesystem_->header, &block_attribute_, &journaling_)
         { }
 
+        [[nodiscard]] Volume & volume() noexcept { return *cfs_basic_filesystem_; }
+        [[nodiscard]] const Volume & volume() const noexcept { return *cfs_basic_filesystem_; }
+
     private:
+        static std::unique_ptr<Volume> checked_volume(std::unique_ptr<Volume> volume)
+        {
+            if (!volume) {
+                throw error::invalid_argument("FileSystem requires a non-null Volume");
+            }
+            return volume;
+        }
+
         using deferenced_pairs_t = struct {
             std::shared_ptr < Inode > child;
             std::vector < std::shared_ptr < Directory > > parents;
@@ -49,7 +65,7 @@ namespace cfs
         template < class InodeType >
         requires (std::is_same_v<InodeType, Inode> || std::is_same_v<InodeType, Directory>)
         InodeType make_child_inode(uint64_t index, Inode * parent) {
-            return InodeType(index, &cfs_basic_filesystem_, &block_manager_, &journaling_, &block_attribute_, parent);
+            return InodeType(index, cfs_basic_filesystem_.get(), &block_manager_, &journaling_, &block_attribute_, parent);
         }
 
         deferenced_pairs_t deference_inode_from_path(vpath_t);

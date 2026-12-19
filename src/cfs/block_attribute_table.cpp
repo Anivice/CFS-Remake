@@ -21,17 +21,23 @@ cfs::BlockAttributeTable::LockedEntry::LockedEntry(
     parent->location_lock_.lock(index);
     const auto offset = index * sizeof(BlockAttribute);
     const auto in_page_offset = offset % parent->parent_fs_governor_->static_info_.block_size;
-    const auto page = offset / parent->parent_fs_governor_->static_info_.block_size +
+    page_ = offset / parent->parent_fs_governor_->static_info_.block_size +
                       parent->parent_fs_governor_->static_info_.data_block_attribute_table_start;
-    cfs_assert_simple(parent->parent_fs_governor_->static_info_.data_block_attribute_table_start <= page
-        && page < parent->parent_fs_governor_->static_info_.data_block_attribute_table_end);
-    const auto pg_data = parent->parent_fs_governor_->lock(page);
+    cfs_assert_simple(parent->parent_fs_governor_->static_info_.data_block_attribute_table_start <= page_
+        && page_ < parent->parent_fs_governor_->static_info_.data_block_attribute_table_end);
+    const auto pg_data = parent->parent_fs_governor_->lock(page_);
     data_ = (BlockAttribute*)(void*)(pg_data.data() + in_page_offset);
     before_ = *data_;
 }
 
 cfs::BlockAttributeTable::LockedEntry::~LockedEntry()
 {
+    try {
+        if (std::memcmp(&before_, data_, sizeof(BlockAttribute)) != 0) {
+            parent_->parent_fs_governor_->mark_dirty(page_);
+        }
+    } catch (...) {
+    }
     parent_->location_lock_.unlock(index_);
 }
 }

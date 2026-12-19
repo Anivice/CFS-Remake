@@ -141,6 +141,7 @@ void cfs::Inode::copy_on_write() // CoW entry
                                                                       inode_construct_info_.journal,
                                                                       inode_construct_info_.block_attribute); // relocate reference
             referenced_inode_->metadata->st_ino = current_referenced_inode_;
+            referenced_inode_->mark_inode_dirty();
 
             if (inode_construct_info_.block_attribute->get<BlockStatusField>(old_) == BlockStatus::Available) {
                 inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(old_);
@@ -174,7 +175,7 @@ void cfs::Inode::root_cow()
     {
         const auto new_lock = inode_construct_info_.parent_fs_governor->
                 lock(new_inode_num_ + static_info_->data_table_start);
-        std::memcpy(new_lock.data(), referenced_inode_->inode_effective_lock_.data(), static_info_->block_size);
+        std::memcpy(new_lock.mutable_data(), referenced_inode_->inode_effective_lock_.data(), static_info_->block_size);
     }
 
     const auto old_ = current_referenced_inode_;
@@ -238,6 +239,7 @@ void cfs::Inode::root_cow()
     // relink root
     inode_construct_info_.parent_fs_governor->header.set_info<RootInodePointerField>(new_inode_num_);
     referenced_inode_->metadata->st_ino = new_inode_num_;
+    referenced_inode_->mark_inode_dirty();
 
     // change old to redundancy
     if (inode_construct_info_.block_attribute->get<BlockStatusField>(old_) == BlockStatus::Available) {
@@ -270,7 +272,7 @@ uint64_t cfs::Inode::copy_on_write_invoked_from_child(const uint64_t cow_index, 
     inode_construct_info_.block_attribute->set<BlockTypeField>(new_block, BlockType::IndexNode);
     const auto new_lock = referenced_inode_->lock_page(new_block);
     cfs_assert_simple(content.size() == static_info_->block_size);
-    std::memcpy(new_lock->data(), content.data(), content.size());
+    std::memcpy(new_lock->mutable_data(), content.data(), content.size());
     // child old block redefined as cow by themselves
 
     // new pair: name, new_block, relink here
@@ -597,7 +599,7 @@ void cfs::Directory::snapshot(const std::string &name)
         uint64_t src_offset = 0;
         auto replace_write_sig = [&](const uint64_t block, const uint64_t size, const uint64_t w_off) {
             const auto blk_lock = inode_construct_info_.parent_fs_governor->lock(level3s[block] + static_info_->data_table_start);
-            std::memcpy(blk_lock.data() + w_off, data.data() + src_offset, size);
+            std::memcpy(blk_lock.mutable_data() + w_off, data.data() + src_offset, size);
             src_offset += size;
         };
 

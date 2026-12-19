@@ -25,7 +25,7 @@ using namespace cfs::error;
 namespace cfs
 {
     Directory FileSystem::make_root_inode() {
-        return make_child_inode<Directory>(cfs_basic_filesystem_.header.get_info<RootInodePointerField>(), nullptr);
+        return make_child_inode<Directory>(cfs_basic_filesystem_->header.get_info<RootInodePointerField>(), nullptr);
     }
 
     FileSystem::deferenced_pairs_t FileSystem::deference_inode_from_path(vpath_t path)
@@ -37,8 +37,8 @@ namespace cfs
 
             std::vector < std::shared_ptr < Directory > > dentries;
             dentries.push_back(
-                std::make_shared<Directory>(cfs_basic_filesystem_.header.get_info<RootInodePointerField>(),
-                &cfs_basic_filesystem_, &block_manager_, &journaling_, &block_attribute_, nullptr));
+                std::make_shared<Directory>(cfs_basic_filesystem_->header.get_info<RootInodePointerField>(),
+                cfs_basic_filesystem_.get(), &block_manager_, &journaling_, &block_attribute_, nullptr));
 
             auto deference = [&](const std::string & name)
             {
@@ -62,7 +62,7 @@ namespace cfs
                 const auto [index, parent] = deference(entry);
                 dentries.emplace_back(std::make_shared<Directory>(
                     index, // inode index
-                    &cfs_basic_filesystem_, &block_manager_, &journaling_, &block_attribute_,
+                    cfs_basic_filesystem_.get(), &block_manager_, &journaling_, &block_attribute_,
                     (Directory*)parent));
             }
 
@@ -72,7 +72,7 @@ namespace cfs
             // get that last one
             return {
                 .child = std::make_shared<Inode>(index,
-                    &cfs_basic_filesystem_, &block_manager_, &journaling_, &block_attribute_,
+                    cfs_basic_filesystem_.get(), &block_manager_, &journaling_, &block_attribute_,
                     (Directory*)parent),
                 .parents = std::move(dentries)
             };
@@ -81,8 +81,8 @@ namespace cfs
         /// return root
         return {
             .child = std::make_shared<Directory>(
-                cfs_basic_filesystem_.header.get_info<RootInodePointerField>(),
-                &cfs_basic_filesystem_,
+                cfs_basic_filesystem_->header.get_info<RootInodePointerField>(),
+                cfs_basic_filesystem_.get(),
                 &block_manager_,
                 &journaling_,
                 &block_attribute_,
@@ -283,7 +283,7 @@ namespace cfs
     int FileSystem::do_flush() noexcept
     {
         GENERAL_TRY() {
-            cfs_basic_filesystem_.sync();
+            cfs_basic_filesystem_->sync();
             return 0;
         }
         GENERAL_CATCH()
@@ -765,11 +765,11 @@ namespace cfs
 
     struct statvfs FileSystem::do_fstat() noexcept
     {
-        const auto used = cfs_basic_filesystem_.header.get_info<AllocatedNonCowBlocksField>();
+        const auto used = cfs_basic_filesystem_->header.get_info<AllocatedNonCowBlocksField>();
         struct statvfs status{};
-        status.f_bsize = cfs_basic_filesystem_.static_info_.block_size;
-        status.f_frsize = cfs_basic_filesystem_.static_info_.block_size;
-        status.f_blocks = cfs_basic_filesystem_.static_info_.data_table_end - cfs_basic_filesystem_.static_info_.data_table_start;
+        status.f_bsize = cfs_basic_filesystem_->static_info_.block_size;
+        status.f_frsize = cfs_basic_filesystem_->static_info_.block_size;
+        status.f_blocks = cfs_basic_filesystem_->static_info_.data_table_end - cfs_basic_filesystem_->static_info_.data_table_start;
         status.f_bfree = status.f_blocks - used;
         status.f_bavail = status.f_blocks - used;
         status.f_files = 0;

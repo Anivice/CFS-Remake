@@ -422,7 +422,7 @@ CFS_TEST(bitmap_mirror_detects_inconsistent_copies)
     {
         const auto & info = stack.volume.static_info_;
         auto guard = stack.volume.lock(info.data_bitmap_backup_start + index / (info.block_size * 8));
-        auto * byte = reinterpret_cast<uint8_t *>(guard.data()) + (index / 8) % info.block_size;
+        auto * byte = reinterpret_cast<uint8_t *>(guard.mutable_data()) + (index / 8) % info.block_size;
         *byte ^= static_cast<uint8_t>(1u << (index % 8));
     }
     CFS_CHECK_THROWS(stack.bitmap.get_bit(index), cfs::error::filesystem_head_corrupt_and_unable_to_recover);
@@ -574,7 +574,7 @@ CFS_TEST(volume_sets_and_clears_clean_flag)
         CFS_CHECK(raw.runtime_info.flags.clean == 1);
     }
     {
-        cfs::Volume volume(disk.path());
+        cfs::MmapVolume volume(disk.path());
         const auto raw = read_raw_superblock(disk.path());
         CFS_CHECK(raw.runtime_info.flags.clean == 0);
     }
@@ -592,7 +592,7 @@ CFS_TEST(volume_rejects_invalid_images)
         std::ofstream stream(small, std::ios::binary);
         stream << "not a filesystem";
     }
-    CFS_CHECK_THROWS(cfs::Volume(directory.path() + "/small.img"),
+    CFS_CHECK_THROWS(cfs::MmapVolume(directory.path() + "/small.img"),
                      cfs::error::cannot_even_read_cfs_header_in_that_small_tiny_file);
     {
         const std::string zero = directory.path() + "/zero.img";
@@ -600,20 +600,20 @@ CFS_TEST(volume_rejects_invalid_images)
         std::vector<char> zeros(4096, 0);
         stream.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
     }
-    CFS_CHECK_THROWS(cfs::Volume(directory.path() + "/zero.img"), cfs::error::not_even_a_cfs_filesystem);
+    CFS_CHECK_THROWS(cfs::MmapVolume(directory.path() + "/zero.img"), cfs::error::not_even_a_cfs_filesystem);
 }
 
 CFS_TEST(volume_block_lock_serialises_writers)
 {
     cfs::test::TempVolume disk(1024 * 1024);
-    cfs::Volume volume(disk.path());
+    cfs::MmapVolume volume(disk.path());
     std::atomic<int> in_critical_section{ 0 };
     std::atomic<int> overlaps{ 0 };
     auto worker = [&volume, &in_critical_section, &overlaps] {
         for (int i = 0; i < 200; ++i) {
             auto guard = volume.lock(2);
             if (in_critical_section.fetch_add(1) != 0) ++overlaps;
-            guard.data()[0] = static_cast<char>(i);
+            guard.mutable_data()[0] = static_cast<char>(i);
             std::this_thread::yield();
             in_critical_section.fetch_sub(1);
         }

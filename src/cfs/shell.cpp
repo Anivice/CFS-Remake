@@ -186,7 +186,7 @@ namespace cfs
         ilog("Bitmap for the whole Volume:\n");
         const auto col = utils::get_screen_row_col().second;
         const auto fs_bitmap_size =
-            fs_.cfs_basic_filesystem_.static_info_.data_table_end - fs_.cfs_basic_filesystem_.static_info_.data_table_start;
+            fs_.cfs_basic_filesystem_->static_info_.data_table_end - fs_.cfs_basic_filesystem_->static_info_.data_table_start;
         for (uint64_t i = 0; i < fs_bitmap_size; i++)
         {
             if (i != 0 && i % col == 0) {
@@ -252,7 +252,7 @@ namespace cfs
 
     void Shell::debug_cat_head()
     {
-        const auto head = fs_.cfs_basic_filesystem_.header.get_info();
+        const auto head = fs_.cfs_basic_filesystem_->header.get_info();
         cat_header(head);
         std::vector<std::pair < std::string, int > > titles = {
             {"Entry", utils::Right },
@@ -295,13 +295,13 @@ namespace cfs
             }
         };
 
-        const auto len = this->fs_.cfs_basic_filesystem_.static_info_.data_table_end - fs_.cfs_basic_filesystem_.static_info_.data_table_start;
+        const auto len = this->fs_.cfs_basic_filesystem_->static_info_.data_table_end - fs_.cfs_basic_filesystem_->static_info_.data_table_start;
         std::vector<uint64_t> bad_blocks;
         for (uint64_t i = 0; i < len; i++)
         {
             if (fs_.mirrored_bitmap_.get_bit(i))
             {
-                auto pg = fs_.cfs_basic_filesystem_.lock(i + fs_.cfs_basic_filesystem_.static_info_.data_table_start);
+                auto pg = fs_.cfs_basic_filesystem_->lock(i + fs_.cfs_basic_filesystem_->static_info_.data_table_start);
                 const uint8_t checksum = cfs::utils::arithmetic::hash5((uint8_t*)pg.data(), pg.size());
                 if (const auto comp = fs_.block_attribute_.get<BlockChecksumField>(i); comp != checksum) {
                     putc(2);
@@ -671,7 +671,7 @@ namespace cfs
             move(vec);
         }
         else if (vec.front() =="sync") {
-            fs_.cfs_basic_filesystem_.sync();
+            fs_.cfs_basic_filesystem_->sync();
         }
         else if (vec.front() =="cat") {
             cat(vec);

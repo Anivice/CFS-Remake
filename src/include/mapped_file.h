@@ -2,6 +2,7 @@
 #define CFS_MAPPED_FILE_H
 
 #include "error.h"
+#include <cstdint>
 #include <sys/mman.h>
 
 /// Cannot open file
@@ -35,8 +36,8 @@ namespace cfs::io
         /// @throws cfs::error::FileOpenError Cannot map file
         void open(const std::string & file);
 
-        /// close the file
-        /// @throws cfs::error::assertion_failed Can't sync or unmap
+        /// close the file without syncing. Volume is responsible for persisting its dirty blocks.
+        /// @throws cfs::error::assertion_failed Can't unmap
         void close();
 
         /// Get mapped file array
@@ -51,9 +52,10 @@ namespace cfs::io
         /// @return file descriptor for this disk file
         [[nodiscard]] int get_fd() const noexcept { return fd; }
 
-        /// sync data
-        /// @throws cfs::error::assertion_failed Can't sync or unmap
-        void sync();
+        /// Sync the byte range [offset, offset + length) only. Page alignment is
+        /// handled here because mmap backends may expose smaller blocks than a page.
+        /// @throws cfs::error::assertion_failed Can't sync
+        void sync(std::uint64_t offset, std::uint64_t length);
     };
 }
 

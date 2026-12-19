@@ -4,16 +4,19 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "bitmap.h"
 #include "cfs_format.h"
 #include "error.h"
-#include "mapped_file.h"
 #include "utils.h"
+#include "volume_storage.h"
 
 make_simple_error_class(cannot_even_read_cfs_header_in_that_small_tiny_file)
 make_simple_error_class(not_even_a_cfs_filesystem)
@@ -82,11 +85,23 @@ namespace cfs
         };
 
     private:
-        io::MappedFile file_;
+        std::unique_ptr<VolumeStorage> storage_;
         BlockLockTable bitlocker_;
+        std::set<uint64_t> dirty_blocks_;
+        mutable std::mutex dirty_mutex_;
+
+        /// Return the address of one block in the storage mapping.
+        /// The pointer is stable until the storage is destroyed.
+        [[nodiscard]] char * block_address(uint64_t index) noexcept;
 
     public:
-        void sync() { file_.sync(); }
+        /// Mark one block as modified. The next sync() will pass exactly this
+        /// block's byte range to the storage backend.
+        void mark_dirty(uint64_t index);
+
+        /// Persist all dirty blocks through the storage backend. Each backend
+        /// sync call receives one block's byte offset and length.
+        void sync();
 
         const Superblock::StaticInfo static_info_;
 
@@ -164,43 +179,60 @@ namespace cfs
             friend class Volume;
         } header;
 
-        /// check headers, fix if possible, and create a bit state locker for all blocks
-        /// @param path_to_block_file Path to block file
+        /// Validate headers, repair them if possible, and create the block lock table.
+        /// The caller owns the storage object and hands it over to the Volume.
+        /// @param storage Initialized byte storage. Volume does not open files or map memory.
         /// @throws cfs::error::cannot_even_read_cfs_header_in_that_small_tiny_file Too small
         /// @throws cfs::error::not_even_a_cfs_filesystem Not CFS
         /// @throws cfs::error::filesystem_head_corrupt_and_unable_to_recover FS corrupt
-        explicit Volume(const std::string & path_to_block_file);
+        explicit Volume(std::unique_ptr<VolumeStorage> storage);
 
         /// lock guard
         class BlockLock {
         private:
-            BlockLockTable * bitlocker_;
+            Volume * owner_;
             char * data_;
             const uint64_t block_address_;
             const uint64_t block_size_;
+            mutable bool dirty_ = false;
 
             /// make lock guard
-            /// @param bitlocker global lock
+            /// @param owner Volume owning the block
             /// @param data block data
             /// @param block_address block ID
             /// @param block_size Block size
             /// @throws cfs::error::assertion_failed out of bounds
-            BlockLock(BlockLockTable *bitlocker, char *data, const uint64_t block_address, const uint64_t block_size)
+            BlockLock(Volume *owner, char *data, const uint64_t block_address, const uint64_t block_size)
                 :
-            bitlocker_(bitlocker),
-            data_(data),
-            block_address_(block_address),
-            block_size_(block_size) {
-                bitlocker_->lock(block_address_);
+                owner_(owner),
+                data_(data),
+                block_address_(block_address),
+                block_size_(block_size) {
+                owner_->bitlocker_.lock(block_address_);
             }
 
         public:
-            /// @throws cfs::error::assertion_failed out of bounds
-            ~BlockLock() noexcept { bitlocker_->unlock(block_address_); }
+            /// Mark the block dirty before releasing the guard when it was modified.
+            ~BlockLock() noexcept {
+                try {
+                    if (dirty_) owner_->mark_dirty(block_address_);
+                } catch (...) {
+                }
+                owner_->bitlocker_.unlock(block_address_);
+            }
 
-            /// get the address of the currently locked block page
-            /// @return data pointer
-            [[nodiscard]] char * data() const noexcept { return data_; }
+            /// Get the read-only view of the currently locked block.
+            [[nodiscard]] const char * data() const noexcept { return data_; }
+
+            /// Get a writable view. The block is marked dirty and will be passed
+            /// to the storage backend by the next Volume::sync().
+            [[nodiscard]] char * mutable_data() const noexcept {
+                dirty_ = true;
+                return data_;
+            }
+
+            /// Mark this block dirty without taking a writable pointer.
+            void mark_dirty() const noexcept { dirty_ = true; }
 
             /// return accessible size
             /// @return accessible size
@@ -216,8 +248,8 @@ namespace cfs
         /// @throws cfs::error::assertion_failed Invalid arguments
         [[nodiscard]] BlockLock lock(uint64_t index);
 
-        /// flush all data, write clean flag, close file
-        ~Volume() noexcept;
+        /// Flush dirty blocks and update the clean flag.
+        virtual ~Volume() noexcept;
 
         NO_COPY_OBJ(Volume);
 

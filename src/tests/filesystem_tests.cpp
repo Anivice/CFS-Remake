@@ -34,7 +34,7 @@ namespace
 CFS_TEST(filesystem_create_read_write_and_layout)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
 
     std::vector<std::string> entries;
     CFS_CHECK_EQ(fs.do_readdir("/", entries), 0);
@@ -70,7 +70,7 @@ CFS_TEST(filesystem_create_read_write_and_layout)
 CFS_TEST(filesystem_write_and_truncate)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
     CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
 
     std::string payload(3000, '\0');
@@ -101,7 +101,7 @@ CFS_TEST(filesystem_write_and_truncate)
 CFS_TEST(filesystem_rename_and_unlink)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
     CFS_CHECK_EQ(fs.do_mkdir("/a", 0755), 0);
     CFS_CHECK_EQ(fs.do_mkdir("/b", 0755), 0);
     CFS_CHECK_EQ(fs.do_create("/a/file", 0644), 0);
@@ -123,7 +123,7 @@ CFS_TEST(filesystem_rename_and_unlink)
 CFS_TEST(filesystem_rmdir_requires_an_empty_directory)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
     CFS_CHECK_EQ(fs.do_mkdir("/dir", 0755), 0);
     CFS_CHECK_EQ(fs.do_create("/dir/file", 0644), 0);
     CFS_CHECK_EQ(fs.do_rmdir("/dir"), -ENOTEMPTY);
@@ -139,7 +139,7 @@ CFS_TEST(filesystem_rmdir_requires_an_empty_directory)
 CFS_TEST(filesystem_chmod_chown_and_times)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
     CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
 
     CFS_CHECK_EQ(fs.do_chmod("/file", S_IFREG | 0600), 0);
@@ -165,7 +165,7 @@ CFS_TEST(filesystem_chmod_chown_and_times)
 CFS_TEST(filesystem_fallocate_symlink_and_statfs)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
 
     CFS_CHECK_EQ(fs.do_access("/missing", F_OK), -ENOENT);
     CFS_CHECK_EQ(fs.do_fallocate("/sparse", 0644, 0, 4096), 0);
@@ -197,7 +197,7 @@ CFS_TEST(filesystem_fallocate_symlink_and_statfs)
 CFS_TEST(filesystem_snapshot_creation_and_cleanup_errors)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
     CFS_CHECK_EQ(fs.do_rollback("missing"), -ENOENT);
     CFS_CHECK_EQ(fs.do_cleanup("missing"), -ENOENT);
     CFS_CHECK_EQ(fs.do_snapshot("s1"), 0);
@@ -210,7 +210,7 @@ CFS_TEST(filesystem_snapshot_creation_and_cleanup_errors)
 CFS_TEST(filesystem_snapshot_preserves_content_and_rolls_back)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
     CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
     CFS_CHECK_EQ(fs.do_write("/file", "version one", 11, 0), 11);
     CFS_CHECK_EQ(fs.do_snapshot("snap"), 0);
@@ -231,7 +231,7 @@ CFS_TEST(filesystem_snapshot_preserves_content_and_rolls_back)
 CFS_TEST(filesystem_snapshot_cleanup)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
-    FileSystem fs(disk.path());
+    FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
     CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
     CFS_CHECK_EQ(fs.do_write("/file", "data", 4, 0), 4);
     CFS_CHECK_EQ(fs.do_snapshot("snap"), 0);
@@ -246,14 +246,14 @@ CFS_TEST(filesystem_state_survives_reopen)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
     {
-        FileSystem fs(disk.path());
+        FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
         CFS_CHECK_EQ(fs.do_mkdir("/dir", 0755), 0);
         CFS_CHECK_EQ(fs.do_create("/dir/file", 0644), 0);
         CFS_CHECK_EQ(fs.do_write("/dir/file", "persisted", 9, 0), 9);
         CFS_CHECK_EQ(fs.do_flush(), 0);
     }
     {
-        FileSystem fs(disk.path());
+        FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
         cfs::stat metadata{};
         CFS_CHECK_EQ(fs.do_getattr("/dir/file", &metadata), 0);
         CFS_CHECK_EQ(metadata.st_size, off_t(9));

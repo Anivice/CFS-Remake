@@ -8,7 +8,10 @@ namespace cfs
 
 void cfs::Journal::putc(const char c)
 {
+    const auto body_offset = static_cast<uint64_t>(journal_body_ - journal_raw_buffer_);
     journal_body_[journal_header_->head] = c;
+    parent_fs_governor_->mark_dirty(
+        journal_start_ + (body_offset + journal_header_->head) / block_size_);
     journal_header_->head = (journal_header_->head + 1) % capacity_;
     if (journal_header_->size < capacity_) {
         ++journal_header_->size;
@@ -16,6 +19,7 @@ void cfs::Journal::putc(const char c)
         // buffer full - discard the oldest element
         journal_header_->tail = (journal_header_->tail + 1) % capacity_;
     }
+    parent_fs_governor_->mark_dirty(journal_start_);
 }
 
 std::vector<uint8_t> cfs::Journal::dump() const
@@ -39,10 +43,11 @@ cfs::Journal::Journal(cfs::Volume *parent_fs_governor):
         parent_fs_governor->bitlocker_.lock(i);
     }
 
-    journal_raw_buffer_ = parent_fs_governor->file_.data() + journal_start_ * block_size_;
+    journal_raw_buffer_ = parent_fs_governor->block_address(journal_start_);
     journal_body_ = journal_raw_buffer_ + sizeof(JournalHeader);
     journal_header_ = (JournalHeader*)journal_raw_buffer_;
-    journal_header_cow_ = (JournalHeader*)(parent_fs_governor->file_.data() + journal_end_ * block_size_ - sizeof(JournalHeader));
+    journal_header_cow_ = (JournalHeader*)(parent_fs_governor->block_address(journal_end_ - 1)
+        + block_size_ - sizeof(JournalHeader));
     *(uint64_t*)&capacity_ = (journal_end_ - journal_start_) * block_size_ - (sizeof(JournalHeader) * 2);
 }
 
@@ -95,6 +100,7 @@ void cfs::Journal::push_action(
         .action_param4 = action_param4,
     };
     j_action.action_param_crc64 = cfs::utils::arithmetic::hash64((uint8_t*)&j_action.action_data, sizeof(j_action.action_data));
+    parent_fs_governor_->mark_dirty(journal_end_ - 1);
     *journal_header_cow_ = *journal_header_;
     for (int i = 0; i < sizeof(j_action); i++) {
         putc(reinterpret_cast<const char *>(&j_action)[i]);

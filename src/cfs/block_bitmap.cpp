@@ -26,9 +26,9 @@ cfs::BlockBitmapView::BlockBitmapView(char *mapped_area, const uint64_t data_blo
 
 cfs::MirroredBlockBitmap::MirroredBlockBitmap(cfs::Volume *parent_fs_governor, Journal * journal)
 :
-    mirror1(parent_fs_governor->file_.data() + parent_fs_governor->static_info_.data_bitmap_start * parent_fs_governor->static_info_.block_size,
+    mirror1(parent_fs_governor->block_address(parent_fs_governor->static_info_.data_bitmap_start),
         parent_fs_governor->static_info_.data_table_end - parent_fs_governor->static_info_.data_table_start),
-    mirror2(parent_fs_governor->file_.data() + parent_fs_governor->static_info_.data_bitmap_backup_start * parent_fs_governor->static_info_.block_size,
+    mirror2(parent_fs_governor->block_address(parent_fs_governor->static_info_.data_bitmap_backup_start),
             parent_fs_governor->static_info_.data_table_end - parent_fs_governor->static_info_.data_table_start),
     parent_fs_governor_(parent_fs_governor),
     journal_(journal)
@@ -76,6 +76,8 @@ void cfs::MirroredBlockBitmap::set_bit(const uint64_t index, const bool new_bit)
     auto lock2 = parent_fs_governor_->lock(bitmap_02);
     mirror1.set_bit(index, new_bit, false);
     mirror2.set_bit(index, new_bit, false);
+    parent_fs_governor_->mark_dirty(bitmap_01);
+    parent_fs_governor_->mark_dirty(bitmap_02);
     success = true;
 }
 }

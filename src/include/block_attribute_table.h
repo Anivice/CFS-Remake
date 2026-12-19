@@ -62,6 +62,7 @@ class Journal;
 
         private:
             const uint64_t index_;
+            uint64_t page_ = 0;
             explicit LockedEntry(BlockAttributeTable * parent, uint64_t index);
 
         public:

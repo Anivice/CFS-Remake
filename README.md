@@ -13,14 +13,27 @@ Dependencies only point downwards in the list below.
 | --- | --- | --- |
 | On-disk format | `src/include/cfs_format.h` | Superblock, block attributes, journal records, the inode layout view and shared enums. This is the only place that describes bytes on disk. |
 | Storage primitives | `src/cfs/bitmap.cpp`, `block_bitmap.cpp`, `block_attribute_table.cpp`, `journal.cpp`, `block_allocator.cpp` | Allocation bits, mirrored copies, block attributes, the transaction journal and block allocation. |
-| Volume | `src/cfs/volume.cpp`, `format.cpp` | The mapped image, per-block locks, header runtime state, image creation and superblock diagnostics. |
+| Volume | `src/cfs/volume.cpp`, `memory_volume.cpp`, `mmap_volume.cpp`, `format.cpp` | The storage boundary, per-block locks, dirty-block tracking, header runtime state, image creation and superblock diagnostics. |
 | Inode layer | `src/cfs/inode_data.cpp`, `inode.cpp` | Block-tree addressing and data I/O (`InodeData`), then CoW-aware metadata, files and directories (`Inode`, `Directory`). |
 | Filesystem facade | `src/cfs/filesystem.cpp`, `path.cpp` | The POSIX/FUSE-style operations (`do_getattr`, `do_read`, ...), path lookup and namespace manipulation. It has no terminal or readline dependency. |
 | CLI layer | `src/cfs/command_template.cpp`, `line_editor.cpp`, `shell.cpp` | Command metadata, readline editing and the interactive/debug `Shell`. Built as a separate target and linked only when requested. |
 | Support | `src/misc/*`, `src/backtracer/error.cpp` | Logging, colours, argument parsing, subprocess helper and error formatting. |
 
-Main type names: `Volume`, `Journal`, `JournalTransaction`, `Bitmap`, `MirroredBlockBitmap`,
-`BlockAttributeTable`, `BlockAllocator`, `InodeData`, `Inode`, `Directory`, `FileSystem` and `Shell`.
+Main type names: `Volume`, `VolumeStorage`, `MemoryVolume`, `MmapVolume`, `Journal`,
+`JournalTransaction`, `Bitmap`, `MirroredBlockBitmap`, `BlockAttributeTable`,
+`BlockAllocator`, `InodeData`, `Inode`, `Directory`, `FileSystem` and `Shell`.
+
+`Volume` is the storage boundary. It owns a `VolumeStorage` (size, writable
+bytes and a byte-range `sync`) and exposes the same CFS operations to the
+higher layers regardless of where those bytes live. `MemoryVolume` backs the
+volume with one memory image, while `MmapVolume` owns an mmap of a block file
+and performs page-aligned `msync` for the requested range. `FileSystem` owns a
+`std::unique_ptr<Volume>`; it never opens files or maps memory itself.
+
+Writes acquire a mutable block view, which marks the block dirty. `Volume::sync()`
+hands only the dirty blocks to its `VolumeStorage`, one byte range per block;
+it never asks the backend to sync the whole volume. The memory backend's sync
+is a no-op.
 
 ### Targets
 
@@ -53,7 +66,9 @@ ctest --test-dir build-tests --output-on-failure
 
 Tests are self-contained (no external test framework). `cfs_core_tests` covers
 bitmaps, block attributes, the journal, the allocator, formatting and volume
-locks; `cfs_inode_tests` covers inode data I/O, resize and multi-level trees;
+locks; `cfs_volume_tests` covers memory and mmap Volume construction, dirty
+block tracking, retrying a failed block sync, and persisting a file system
+through a storage that only commits the ranges passed to `sync`; `cfs_inode_tests` covers inode data I/O, resize and multi-level trees;
 `cfs_filesystem_tests` exercises the public filesystem API including snapshots;
 `cfs_command_tests` validates command-template parsing. Every test creates its
 own temporary volume image so tests can run in any order or in parallel.
