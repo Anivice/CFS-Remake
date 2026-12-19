@@ -20,6 +20,7 @@ utils::OptionSpecList mkfsMainArgument = {
     { .short_name = 'p', .long_name = "path",       .argument_required = true,  .description = "Path to CFS archive file" },
     { .short_name = 'L', .long_name = "label",      .argument_required = true,  .description = "CFS label" },
     { .short_name = 'b', .long_name = "block",      .argument_required = true,  .description = "Block size" },
+    { .short_name = -1,  .long_name = "journal-blocks", .argument_required = true, .description = "Journal budget in blocks, including two redundant headers (default: 20% of body, at least 64)" },
 };
 
 int mkfs_main(int argc, char** argv)
@@ -54,8 +55,20 @@ int mkfs_main(int argc, char** argv)
             if (parsed.contains("block")) {
                 block_size = std::strtoul(parsed["block"].c_str(), nullptr, 10);
             }
+            uint64_t journal_blocks = 0;
+            if (parsed.contains("journal-blocks")) {
+                const auto & text = parsed["journal-blocks"];
+                char * end = nullptr;
+                journal_blocks = std::strtoull(text.c_str(), &end, 10);
+                if (text.empty() || end == text.c_str() || *end != '\0') {
+                    throw cfs::error::invalid_argument("--journal-blocks must be a whole number of blocks");
+                }
+            }
 
-            cfs::make_cfs(path, block_size, label);
+            const auto report = cfs::make_cfs(path, block_size, label, journal_blocks);
+            std::cout << "data_blocks=" << report.data_blocks
+                      << " journal_blocks=" << report.journal_blocks
+                      << " max_transaction_blocks=" << report.max_transaction_blocks << "\n";
         } else {
             throw std::invalid_argument("Missing CFS file path");
         }

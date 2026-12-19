@@ -239,7 +239,7 @@ static int fuse_do_mknod(const char *path, const mode_t mode, const dev_t device
 int fuse_statfs(const char *, struct statvfs *status)
 {
     set_thread_name("fuse_statfs");
-    if (cfs_entity_ptr->is_corrupted()) return -EIO;
+    if (cfs_entity_ptr->volume().is_unavailable()) return -EIO;
     *status = cfs_entity_ptr->do_fstat();
     return 0;
 }

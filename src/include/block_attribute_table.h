@@ -18,6 +18,7 @@ namespace cfs
     class BlockTypeField { };
     class OomScanCountField { };
     class BlockChecksumField { };
+    class BlockChecksumSealedField { };
 
     class BlockAttributeTable
     {
@@ -43,6 +44,10 @@ namespace cfs
 
         explicit BlockAttributeTable(Volume * parent_fs_governor, Journal * journal = nullptr);
 
+        /// Formatter hook: install the independent seals for the initially
+        /// zeroed attribute pages. Must run before the first table is opened.
+        static void initialize_checksum_seals(Volume & volume);
+
         class LockedEntry {
             BlockAttribute before_{};
             BlockAttributeTable * parent_;
@@ -64,6 +69,13 @@ namespace cfs
     protected:
         [[nodiscard]] LockedEntry lock(const uint64_t index) { return LockedEntry(this, index); }
 
+    private:
+        [[nodiscard]] uint64_t checksum_block(uint64_t attribute_page) const noexcept;
+        [[nodiscard]] AttributePageSeal & seal(uint64_t attribute_page) noexcept;
+        [[nodiscard]] const AttributePageSeal & seal(uint64_t attribute_page) const noexcept;
+        void verify_attribute_page(uint64_t attribute_page);
+        void refresh_attribute_page_seal(uint64_t attribute_page);
+
     public:
         BlockAttribute get(const uint64_t index) { return *lock(index); }
 
@@ -71,14 +83,16 @@ namespace cfs
         requires (std::is_same_v<Type, BlockStatusField>
             || std::is_same_v<Type, BlockTypeField>
             || std::is_same_v<Type, OomScanCountField>
-            || std::is_same_v<Type, BlockChecksumField>)
+            || std::is_same_v<Type, BlockChecksumField>
+            || std::is_same_v<Type, BlockChecksumSealedField>)
         uint32_t get(uint64_t index);
 
         template < typename Type >
         requires (std::is_same_v<Type, BlockStatusField>
             || std::is_same_v<Type, BlockTypeField>
             || std::is_same_v<Type, OomScanCountField>
-            || std::is_same_v<Type, BlockChecksumField>)
+            || std::is_same_v<Type, BlockChecksumField>
+            || std::is_same_v<Type, BlockChecksumSealedField>)
         void set(uint64_t index, uint32_t value);
 
         template < typename Type >
@@ -101,12 +115,14 @@ namespace cfs
     requires (std::is_same_v<Type, BlockStatusField>
         || std::is_same_v<Type, BlockTypeField>
         || std::is_same_v<Type, OomScanCountField>
-        || std::is_same_v<Type, BlockChecksumField>)
+        || std::is_same_v<Type, BlockChecksumField>
+        || std::is_same_v<Type, BlockChecksumSealedField>)
     uint32_t BlockAttributeTable::get(const uint64_t index)
     {
         if constexpr (std::is_same_v<Type, BlockStatusField>) return lock(index)->block_status;
         else if constexpr (std::is_same_v<Type, BlockTypeField>) return lock(index)->block_type;
         else if constexpr (std::is_same_v<Type, OomScanCountField>) return lock(index)->allocation_oom_scan_per_refresh_count;
+        else if constexpr (std::is_same_v<Type, BlockChecksumSealedField>) return lock(index)->checksum_sealed;
         else return lock(index)->block_checksum;
     }
 
@@ -114,14 +130,19 @@ namespace cfs
     requires (std::is_same_v<Type, BlockStatusField>
         || std::is_same_v<Type, BlockTypeField>
         || std::is_same_v<Type, OomScanCountField>
-        || std::is_same_v<Type, BlockChecksumField>)
+        || std::is_same_v<Type, BlockChecksumField>
+        || std::is_same_v<Type, BlockChecksumSealedField>)
     void BlockAttributeTable::set(const uint64_t index, const uint32_t value)
     {
         auto lock_ = lock(index);
         if constexpr (std::is_same_v<Type, BlockStatusField>) lock_->block_status = value;
         else if constexpr (std::is_same_v<Type, BlockTypeField>) lock_->block_type = value;
         else if constexpr (std::is_same_v<Type, OomScanCountField>) lock_->allocation_oom_scan_per_refresh_count = value;
-        else lock_->block_checksum = value;
+        else if constexpr (std::is_same_v<Type, BlockChecksumSealedField>) lock_->checksum_sealed = value != 0;
+        else {
+            lock_->block_checksum = value;
+            lock_->checksum_sealed = 1;
+        }
     }
 
     template<typename Type>

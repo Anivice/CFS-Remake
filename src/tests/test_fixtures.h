@@ -57,7 +57,8 @@ namespace cfs::test
     public:
         explicit TempVolume(const uint64_t size = 8ull * 1024 * 1024,
                             const uint64_t block_size = 512,
-                            const std::string & label = "test")
+                            const std::string & label = "test",
+                            const uint64_t journal_blocks = 0)
             : path_(directory_.path() + "/volume.img")
         {
             const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -70,7 +71,7 @@ namespace cfs::test
             if (truncate_result != 0) {
                 throw std::runtime_error(std::string("ftruncate temporary volume failed: ") + std::strerror(saved_errno));
             }
-            cfs::make_cfs(path_, block_size, label);
+            static_cast<void>(cfs::make_cfs(path_, block_size, label, journal_blocks));
         }
 
         [[nodiscard]] const std::string & path() const noexcept { return path_; }

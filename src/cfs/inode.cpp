@@ -609,7 +609,6 @@ void cfs::Directory::snapshot(const std::string &name)
     inode_construct_info_.block_attribute->set<BlockStatusField>(new_inode_index,
         BlockStatus::SnapshotEntryPoint);
     refresh_snapshot_statuses();
-    inode_construct_info_.parent_fs_governor->sync();
 }
 
 void cfs::Directory::revert(const std::string &name)
@@ -653,7 +652,6 @@ void cfs::Directory::revert(const std::string &name)
 
     save_dentry_unblocked();
     refresh_snapshot_statuses();
-    inode_construct_info_.parent_fs_governor->sync();
 }
 
 void cfs::Directory::delete_snapshot(const std::string &name)
@@ -684,6 +682,18 @@ void cfs::Directory::delete_snapshot(const std::string &name)
 
     std::vector<uint8_t> active_bitmap(map_bytes, 0);
     collect_reachable_unblocked(active_bitmap);
+    // An older superblock bank still advertises its root as fallback. Keep
+    // every block in that tree as well when deciding what is reclaimable.
+    for (const uint64_t fallback_root : inode_construct_info_.parent_fs_governor->retained_root_pointers()) {
+        if (fallback_root == current_referenced_inode_) continue;
+        Directory fallback(fallback_root,
+            inode_construct_info_.parent_fs_governor,
+            inode_construct_info_.block_manager,
+            inode_construct_info_.journal,
+            inode_construct_info_.block_attribute,
+            nullptr);
+        fallback.collect_reachable_unblocked(active_bitmap);
+    }
 
     std::vector<uint8_t> remaining_snapshot_union(map_bytes, 0);
     std::vector<uint8_t> remaining_snapshot_roots(map_size, 0);
@@ -716,5 +726,4 @@ void cfs::Directory::delete_snapshot(const std::string &name)
     dentry_map_reversed_search_map_.erase(target_index);
     save_dentry_unblocked();
     refresh_snapshot_statuses();
-    inode_construct_info_.parent_fs_governor->sync();
 }

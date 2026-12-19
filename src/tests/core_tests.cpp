@@ -207,6 +207,7 @@ CFS_TEST(attributes_fresh_root_and_fields)
     const BlockAttribute root = stack.attributes.get(0);
     CFS_CHECK_EQ(root.block_status, uint32_t(BlockStatus::Available));
     CFS_CHECK_EQ(root.block_type, uint32_t(BlockType::IndexNode));
+    CFS_CHECK_EQ(root.checksum_sealed, uint32_t(1));
     {
         auto root_data = stack.volume.lock(stack.volume.static_info_.data_table_start);
         CFS_CHECK_EQ(root.block_checksum, uint32_t(cfs::utils::arithmetic::hash22(
@@ -214,6 +215,7 @@ CFS_TEST(attributes_fresh_root_and_fields)
     }
 
     stack.attributes.clear(5);
+    CFS_CHECK_EQ(stack.attributes.get<BlockChecksumSealedField>(5), uint32_t(0));
     stack.attributes.set<BlockStatusField>(5, BlockStatus::SnapshotEntryPoint);
     stack.attributes.set<BlockTypeField>(5, BlockType::PointerBlock);
     stack.attributes.set<OomScanCountField>(5, 9);
@@ -227,6 +229,10 @@ CFS_TEST(attributes_fresh_root_and_fields)
     stack.attributes.set<BlockChecksumField>(5, 0x2AAAAAu);
     CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(5), uint32_t(0x2AAAAAu));
     CFS_CHECK_EQ(stack.attributes.get(5).block_checksum, uint32_t(0x2AAAAAu));
+    CFS_CHECK_EQ(stack.attributes.get<BlockChecksumSealedField>(5), uint32_t(1));
+    stack.attributes.set<BlockChecksumField>(5, 0);
+    CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(5), uint32_t(0));
+    CFS_CHECK_EQ(stack.attributes.get<BlockChecksumSealedField>(5), uint32_t(1));
 
 }
 
@@ -317,6 +323,7 @@ CFS_TEST(allocator_allocates_distinct_unused_blocks)
     CFS_CHECK(stack.allocator.is_allocated(second));
     CFS_CHECK_EQ(stack.allocator.dump_bitmap().size(), (count + 7) / 8);
     CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(first), uint32_t(0));
+    CFS_CHECK_EQ(stack.attributes.get<BlockChecksumSealedField>(first), uint32_t(0));
 }
 
 CFS_TEST(allocator_reports_exhaustion)
@@ -380,7 +387,9 @@ CFS_TEST(format_superblock_is_self_consistent)
     CFS_CHECK(info.data_bitmap_start < info.data_bitmap_end);
     CFS_CHECK_EQ(info.data_bitmap_end, info.data_bitmap_backup_start);
     CFS_CHECK_EQ(info.data_bitmap_backup_end, info.data_block_attribute_table_start);
-    CFS_CHECK_EQ(info.data_block_attribute_table_end, info.data_table_start);
+    CFS_CHECK_EQ(info.data_block_attribute_table_end, info.attribute_checksum_start);
+    CFS_CHECK(info.attribute_checksum_start < info.attribute_checksum_end);
+    CFS_CHECK_EQ(info.attribute_checksum_end, info.data_table_start);
     CFS_CHECK_EQ(info.data_table_end, info.journal_start);
     CFS_CHECK_EQ(info.journal_end, info.blocks - cfs_header_copies_per_side);
     CFS_CHECK(info.data_table_end - info.data_table_start > 0);

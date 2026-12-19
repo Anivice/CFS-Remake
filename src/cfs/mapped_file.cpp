@@ -1,5 +1,6 @@
 #include "mapped_file.h"
 #include <sys/mman.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,6 +28,15 @@ namespace cfs::io
         fd = ::open(file.c_str(), O_RDWR);
         if (fd == -1) {
             throw error::FileOpenError("invalid fd returned by ::open(\"", file, "\", O_RDWR)");
+        }
+        // The root gate only covers one Volume instance. An advisory lock on
+        // the image inode covers independent opens, mounts, CLI and offline
+        // repair. It is acquired before mmap or any replay/modification and is
+        // released automatically when the descriptor closes (including a
+        // crashed process).
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            throw error::FileOpenError("CFS image is already owned by another writable opener: ", file);
         }
 
         struct stat st = { };

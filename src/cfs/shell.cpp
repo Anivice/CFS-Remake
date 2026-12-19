@@ -139,7 +139,7 @@ namespace cfs
             return;
         }
         std::cout << "journal: sequence=" << status.sequence
-                  << " state=" << (status.committed ? "committed" : "clean")
+                  << " state=" << (status.committed ? "committed" : status.prepared ? "prepared" : "clean")
                   << " blocks=" << status.block_count
                   << " payload_bytes=" << status.payload_bytes << std::endl;
     }

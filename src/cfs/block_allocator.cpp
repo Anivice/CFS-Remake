@@ -28,6 +28,7 @@ uint64_t cfs::BlockAllocator::allocate()
         block_attribute_->clear(index, {
             .block_status = BlockStatus::Available,
             .block_type = BlockType::CowRedundancy,
+            .checksum_sealed = 0,
             .allocation_oom_scan_per_refresh_count = 0,
             .block_checksum = 0
         });

@@ -17,11 +17,13 @@ namespace cfs
 
     /// Redo write-ahead log for one committed transaction at a time.
     ///
-    /// The log occupies the journal region described by the superblock:
-    /// block journal_start is the header/commit marker and the remaining
-    /// blocks hold the complete post-images of every dirty home block.
-    /// commit() persists the payload first, then the commit header, then the
-    /// home blocks, and finally clears the marker (checkpoint).
+    /// The journal region starts with two independent checksummed header
+    /// copies. Payload starts after both copies and holds a dense index array
+    /// followed by the complete post-image of every dirty home block.
+    /// Commit writes payload + barrier, Prepared to both copies, Committed to
+    /// both copies, then checkpoints home blocks, and finally writes Clean to
+    /// both copies. A crash therefore leaves either a committed record that can
+    /// be replayed, or a provably uncommitted record that can be discarded.
     class Journal
     {
         Volume * parent_;
@@ -30,11 +32,24 @@ namespace cfs
         const uint64_t block_size_;
         uint64_t next_sequence_ = 1;
 
+        struct EffectiveHeader
+        {
+            bool valid = false;
+            bool conflict = false;
+            bool normalized = false;
+            JournalSuperblock header{};
+        };
+
+        static EffectiveHeader inspect_headers(Volume & volume);
+        static void write_header(Volume & volume, uint64_t slot, const JournalSuperblock & header);
+        static void write_clean_pair(Volume & volume, uint64_t sequence);
+
     public:
         struct Status
         {
             bool valid = false;
             bool committed = false;
+            bool prepared = false;
             uint64_t sequence = 0;
             uint64_t block_count = 0;
             uint64_t payload_bytes = 0;
@@ -47,11 +62,14 @@ namespace cfs
         /// @return the committed transaction id, or 0 when nothing was dirty.
         uint64_t commit();
 
-        /// Decode the current journal header without modifying anything.
+        /// Decode the current journal header pair without modifying anything.
         [[nodiscard]] Status status() const;
 
-        /// Replay a committed record into memory and to the home blocks.  Used
-        /// by Volume construction before any normal operation can run.
+        /// Maximum distinct dirty home blocks one transaction can carry.
+        [[nodiscard]] uint64_t maximum_dirty_blocks() const noexcept;
+
+        /// Inspect, replay or discard the journal state. Used by Volume
+        /// construction before any normal operation can run.
         static void replay_pending(Volume & volume);
 
         NO_COPY_OBJ(Journal);

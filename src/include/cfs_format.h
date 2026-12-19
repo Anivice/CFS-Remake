@@ -58,6 +58,10 @@ namespace cfs
             uint64_t data_bitmap_backup_end;
             uint64_t data_block_attribute_table_start;
             uint64_t data_block_attribute_table_end;
+            /// One CRC64 per attribute page. These blocks are part of the
+            /// layout and are never treated as attribute pages themselves.
+            uint64_t attribute_checksum_start;
+            uint64_t attribute_checksum_end;
             uint64_t data_table_start;
             uint64_t data_table_end;
             uint64_t journal_start;
@@ -71,11 +75,11 @@ namespace cfs
         };
         RuntimeInfo runtime_info;
 
-        uint64_t _reserved[38];
+        uint64_t _reserved[36];
     };
     static_assert(sizeof(Superblock) == cfs_header_size, "Faulty header size");
     constexpr uint64_t cfs_minimum_size = 1024 * 1024 * 1;
-    constexpr uint32_t cfs_disk_format_version = 3;
+    constexpr uint32_t cfs_disk_format_version = 4;
     constexpr uint64_t cfs_header_copies_per_side = 4;
     constexpr uint64_t cfs_header_copies = cfs_header_copies_per_side * 2;
     constexpr uint64_t cfs_header_banks = 2;
@@ -115,21 +119,41 @@ namespace cfs
     struct BlockAttribute {
         uint32_t block_status:2;    // => BlockStatus
         uint32_t block_type:2;      // => BlockType
-        uint32_t _reserved:2;
+        /// Set once the block's checksum has been committed. Zero alone is no
+        /// longer evidence that a block is a fresh allocation: a sealed block
+        /// may legitimately hash to zero. Fresh allocations clear this bit.
+        uint32_t checksum_sealed:1;
         uint32_t allocation_oom_scan_per_refresh_count:4;
         uint32_t block_checksum:22;
+        uint32_t _reserved:1;
     };
     static_assert(sizeof(BlockAttribute) == cfs_block_attribute_size, "Faulty attribute size");
 
-    /// Write-ahead log superblock, stored at the first block of the journal.
-    /// Payload lives in every following journal block: a dense array of
-    /// uint64_t block indexes followed by the same number of complete block
-    /// images.  A header with state == JournalCommitted is the commit marker.
-    constexpr uint64_t cfs_journal_magic = 0x43465357414C4A31ULL; // CFSWALJ1
-    constexpr uint32_t cfs_journal_format_version = 1;
+    /// Independent seal for one block-attribute page. An all-zero seal is
+    /// never valid; a cleared checksum cannot make an attribute page trusted.
+    constexpr uint64_t cfs_attribute_page_magic = 0x4346534154545253ULL; // CFSATTRS
+    struct AttributePageSeal {
+        uint64_t magic;
+        uint64_t checksum;
+    };
+    static_assert(sizeof(AttributePageSeal) == 16);
+
+    /// The first two journal blocks are independent, checksummed copies of
+    /// the transaction header. Payload starts after both copies: a dense
+    /// uint64_t block index array followed by that many full block images.
+    ///
+    /// A transaction first writes Prepared to both copies, then Committed to
+    /// both. Only after both Committed copies are durable may home blocks be
+    /// overwritten. Consequently an older Clean copy can never survive a
+    /// partially checkpointed transaction: recovery either finds a Committed
+    /// copy, a Prepared (never committed) copy, or reports invalid state.
+    constexpr uint64_t cfs_journal_magic = 0x43465357414C4A32ULL; // CFSWALJ2
+    constexpr uint32_t cfs_journal_format_version = 2;
+    constexpr uint64_t cfs_journal_header_blocks = 2;
     enum JournalState : uint32_t {
         JournalClean = 0,
         JournalCommitted = 1,
+        JournalPrepared = 2,
     };
     struct JournalSuperblock {
         uint64_t magic;
@@ -144,6 +168,10 @@ namespace cfs
         uint64_t header_checksum;
     };
     static_assert(sizeof(JournalSuperblock) <= cfs_header_size);
+
+    [[nodiscard]] uint64_t journal_header_checksum(const JournalSuperblock & header) noexcept;
+    void seal_journal_header(JournalSuperblock & header) noexcept;
+    [[nodiscard]] bool journal_header_is_valid(const JournalSuperblock & header) noexcept;
 
     constexpr uint64_t cfs_snapshot_bitmap_magic = 0x434653424D415031ULL; // CFSBMAP1
     struct SnapshotBitmapFooter {

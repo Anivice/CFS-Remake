@@ -48,6 +48,20 @@ namespace cfs
         /// True after a block checksum mismatch; all normal operations return -EIO.
         [[nodiscard]] bool is_corrupted() const noexcept { return cfs_basic_filesystem_->is_corrupted(); }
 
+        /// Capacity calculated from the allocation bitmap. @p free_blocks is
+        /// what the allocator can actually hand out now. @p reclaimable_blocks
+        /// is reported separately only after ownership was independently
+        /// validated; it is never folded into free capacity.
+        struct SpaceInfo
+        {
+            std::uint64_t total_blocks = 0;
+            std::uint64_t allocated_blocks = 0;
+            std::uint64_t free_blocks = 0;
+            std::uint64_t reclaimable_blocks = 0;
+            bool ownership_verified = false;
+        };
+        [[nodiscard]] SpaceInfo space_info() noexcept;
+
     private:
         static std::unique_ptr<Volume> checked_volume(std::unique_ptr<Volume> volume)
         {
@@ -56,6 +70,16 @@ namespace cfs
             }
             return volume;
         }
+
+        /// Persist the operation's staged changes and then disarm the rollback
+        /// guard. If commit() throws, the guard either restores memory (before
+        /// any durable marker) or leaves the volume EIO-unavailable so reopen
+        /// can replay the committed record.
+        void commit_operation(Volume::Transaction & transaction);
+
+        /// Flush completed read-side seals, then safely release unreachable
+        /// blocks before a mutation. Returns zero or a negative errno.
+        [[nodiscard]] int reclaim_before_operation(bool force = false) noexcept;
 
         using deferenced_pairs_t = struct {
             std::shared_ptr < Inode > child;

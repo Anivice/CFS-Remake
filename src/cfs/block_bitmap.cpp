@@ -58,6 +58,8 @@ void cfs::MirroredBlockBitmap::set_bit(const uint64_t index, const bool new_bit)
     const auto bitmap_02 = parent_fs_governor_->static_info_.data_bitmap_backup_start + page_bare;
     auto lock1 = parent_fs_governor_->lock(bitmap_01);
     auto lock2 = parent_fs_governor_->lock(bitmap_02);
+    parent_fs_governor_->prepare_block_mutation(bitmap_01);
+    parent_fs_governor_->prepare_block_mutation(bitmap_02);
     mirror1.set_bit(index, new_bit);
     mirror2.set_bit(index, new_bit);
     lock1.mark_dirty();

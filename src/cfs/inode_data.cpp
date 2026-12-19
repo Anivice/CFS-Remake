@@ -22,15 +22,16 @@ cfs::InodeData::PageLock::PageLock(const uint64_t index, Volume *fs,
     before_.resize(lock_.size());
     std::memcpy(before_.data(), lock_.data(), lock_.size());
 
-    // A zero checksum is the formatter/allocator's "not sealed yet" state.
-    // Every other block is verified before its bytes may be read or copied.
-    const uint32_t stored = parent_->block_attribute_->get<BlockChecksumField>(index_);
-    if (stored == 0) {
+    // Sealing is explicit. A sealed block whose 22-bit hash happens to be
+    // zero must still be verified; a cleared checksum cannot opt out of the
+    // check because the attribute page itself is sealed independently.
+    const BlockAttribute attr = parent_->block_attribute_->get(index_);
+    if (!attr.checksum_sealed) {
         checksum_unsealed_ = true;
     } else {
         const uint32_t actual = utils::arithmetic::hash22(
             reinterpret_cast<const uint8_t *>(lock_.data()), lock_.size());
-        if (stored != actual) fs->report_silent_corruption(index_, stored, actual);
+        if (attr.block_checksum != actual) fs->report_silent_corruption(index_, attr.block_checksum, actual);
     }
 }
 
@@ -327,16 +328,21 @@ cfs::InodeData::InodeData(
     block_size_(parent_fs_governor->static_info_.block_size),
     block_index_(index)
 {
-    const uint32_t stored = block_attribute_->get<BlockChecksumField>(block_index_);
-    if (stored == 0) {
+    const BlockAttribute attr = block_attribute_->get(block_index_);
+    if (!attr.checksum_sealed) {
         inode_checksum_unsealed_ = true;
     } else {
         const uint32_t actual = utils::arithmetic::hash22(
             reinterpret_cast<const uint8_t *>(inode_effective_lock_.data()), inode_effective_lock_.size());
-        if (stored != actual) {
-            parent_fs_governor_->report_silent_corruption(block_index_, stored, actual);
+        if (attr.block_checksum != actual) {
+            parent_fs_governor_->report_silent_corruption(block_index_, attr.block_checksum, actual);
         }
     }
+    // Inode metadata is edited through this view rather than through
+    // mutable_data(). Capture its original bytes now, before any caller can
+    // change it, so a failed operation can restore the whole inode block.
+    parent_fs_governor_->prepare_block_mutation(
+        index + parent_fs_governor->static_info_.data_table_start);
     convert(const_cast<char *>(inode_effective_lock_.data()), parent_fs_governor->static_info_.block_size);
     before_.resize(inode_effective_lock_.size());
     std::memcpy(before_.data(), inode_effective_lock_.data(), inode_effective_lock_.size());

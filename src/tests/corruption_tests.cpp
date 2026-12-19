@@ -10,8 +10,10 @@
 #include <thread>
 #include <vector>
 
+#include "block_attribute_table.h"
 #include "filesystem.h"
 #include "mmap_volume.h"
+#include "utils.h"
 
 using namespace cfs;
 
@@ -167,6 +169,69 @@ CFS_TEST(silent_root_corruption_is_caught_by_statfs_and_poisons_the_volume)
     cfs::stat metadata{};
     CFS_CHECK_EQ(fs.do_getattr("/", &metadata), -EIO);
     CFS_CHECK_EQ(fs.do_write("/new", "x", 1, 0), -EIO);
+}
+
+CFS_TEST(sealed_zero_checksum_cannot_bypass_block_verification)
+{
+    cfs::test::TempVolume disk(8ull * 1024 * 1024);
+    {
+        FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+        CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+        CFS_CHECK_EQ(fs.do_flush(), 0);
+        const uint64_t root = fs.volume().header.get_info<RootInodePointerField>();
+        uint32_t actual = 0;
+        {
+            const auto guard = fs.volume().lock(fs.volume().static_info_.data_table_start + root);
+            actual = utils::arithmetic::hash22(
+                reinterpret_cast<const uint8_t *>(guard.data()), guard.size());
+        }
+        CFS_CHECK(actual != 0);
+
+        // A logically changed, validly sealed attribute page says "sealed with
+        // checksum zero". That value must still be verified, not interpreted
+        // as a fresh allocation that may be sealed on access.
+        {
+            BlockAttributeTable attributes(&fs.volume());
+            attributes.set<BlockChecksumField>(root, 0);
+            CFS_CHECK_EQ(attributes.get<BlockChecksumSealedField>(root), uint32_t(1));
+        }
+        CFS_CHECK_EQ(fs.do_fstat().f_blocks, std::uint64_t(0));
+        CFS_CHECK(fs.volume().is_corrupted());
+    }
+    FileSystem reopened(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK(!reopened.volume().is_corrupted());
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(reopened.do_getattr("/file", &metadata), 0);
+}
+
+CFS_TEST(silent_attribute_page_damage_including_snapshot_flag_is_detected)
+{
+    cfs::test::TempVolume disk(8ull * 1024 * 1024);
+    {
+        FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+        CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+        CFS_CHECK_EQ(fs.do_snapshot("snap"), 0);
+        CFS_CHECK_EQ(fs.do_flush(), 0);
+        cfs::stat snapshot_metadata{};
+        CFS_CHECK_EQ(fs.do_getattr("/snap", &snapshot_metadata), 0);
+        const auto & info = fs.volume().static_info_;
+        const uint64_t byte = snapshot_metadata.st_ino * sizeof(BlockAttribute);
+        {
+            auto guard = fs.volume().lock(info.data_block_attribute_table_start
+                + byte / info.block_size);
+            // Flip one of the SnapshotEntryPoint status bits without updating
+            // the independent attribute-page seal.
+            guard.mutable_data()[byte % info.block_size] ^= static_cast<char>(0x01);
+        }
+        std::vector<std::string> entries;
+        CFS_CHECK_EQ(fs.do_readdir("/", entries), -EIO);
+        CFS_CHECK(fs.volume().is_corrupted());
+        CFS_CHECK_EQ(fs.do_getattr("/snap", &snapshot_metadata), -EIO);
+    }
+    FileSystem reopened(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK(!reopened.volume().is_corrupted());
+    cfs::stat restored{};
+    CFS_CHECK_EQ(reopened.do_getattr("/snap", &restored), 0);
 }
 
 CFS_TEST_MAIN()

@@ -57,6 +57,7 @@ void cfs::Volume::HeaderAccessor::set(const Superblock::RuntimeInfo & info)
     dirty_ = true;
     for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
         const uint64_t block = header_copy_block(pending_bank_, slot, parent_->static_info_.blocks);
+        parent_->prepare_block_mutation(block);
         std::memcpy(parent_->block_address(block), &updated, sizeof(updated));
         parent_->mark_dirty(block);
     }
@@ -120,7 +121,9 @@ namespace
             && info.data_bitmap_backup_start < info.data_bitmap_backup_end
             && info.data_bitmap_backup_end == info.data_block_attribute_table_start
             && info.data_block_attribute_table_start < info.data_block_attribute_table_end
-            && info.data_block_attribute_table_end == info.data_table_start
+            && info.data_block_attribute_table_end == info.attribute_checksum_start
+            && info.attribute_checksum_start < info.attribute_checksum_end
+            && info.attribute_checksum_end == info.data_table_start
             && info.data_table_start < info.data_table_end
             && info.data_table_end == info.journal_start
             && info.journal_start < info.journal_end
@@ -234,13 +237,32 @@ cfs::Volume::Volume(std::unique_ptr<VolumeStorage> storage)
     if (repaired) storage_->barrier();
 }
 
+std::vector<uint64_t> cfs::Volume::retained_root_pointers() const
+{
+    std::vector<uint64_t> roots;
+    const uint64_t map_size = static_info_.data_table_end - static_info_.data_table_start;
+    for (uint64_t bank = 0; bank < cfs_header_banks; ++bank) {
+        for (uint64_t slot = 0; slot < cfs_header_copies_per_bank; ++slot) {
+            const uint64_t block = header_copy_block(bank, slot, static_info_.blocks);
+            Superblock copy{};
+            std::memcpy(&copy, storage_->data() + block * static_info_.block_size, sizeof(copy));
+            if (!is_valid_copy(copy)) continue;
+            if (std::memcmp(&copy.static_info, &static_info_, sizeof(static_info_)) != 0) continue;
+            const uint64_t root = copy.runtime_info.root_inode_pointer;
+            if (root >= map_size) continue;
+            if (std::find(roots.begin(), roots.end(), root) == roots.end()) roots.push_back(root);
+        }
+    }
+    return roots;
+}
+
 char * cfs::Volume::block_address(const uint64_t index) noexcept
 {
     return storage_->data() + index * static_info_.block_size;
 }
 
 void cfs::Volume::report_silent_corruption(
-    const uint64_t block, const uint32_t stored_checksum, const uint32_t actual_checksum)
+    const uint64_t block, const uint64_t stored_checksum, const uint64_t actual_checksum)
 {
     if (!corrupted_) {
         corrupted_ = true;
@@ -256,6 +278,71 @@ void cfs::Volume::mark_dirty(const uint64_t index)
 {
     cfs_assert_simple(index < static_info_.blocks);
     dirty_blocks_.insert(index);
+}
+
+void cfs::Volume::prepare_block_mutation(const uint64_t index)
+{
+    cfs_assert_simple(index < static_info_.blocks);
+    if (!transaction_active_ || transaction_before_.contains(index)) return;
+    auto & bytes = transaction_before_[index];
+    bytes.resize(static_info_.block_size);
+    std::memcpy(bytes.data(), block_address(index), static_info_.block_size);
+}
+
+cfs::Volume::Transaction::Transaction(Volume *owner) : owner_(owner), active_(true) { }
+
+cfs::Volume::Transaction::Transaction(Transaction &&other) noexcept
+    : owner_(other.owner_), active_(other.active_)
+{
+    other.owner_ = nullptr;
+    other.active_ = false;
+}
+
+cfs::Volume::Transaction::~Transaction()
+{
+    if (!active_ || owner_ == nullptr) return;
+    if (!owner_->sync_poisoned_) {
+        try {
+            for (const auto & [index, bytes] : owner_->transaction_before_) {
+                std::memcpy(owner_->block_address(index), bytes.data(), bytes.size());
+            }
+            owner_->dirty_blocks_ = owner_->transaction_dirty_before_;
+            owner_->header.logical_ = owner_->transaction_header_before_;
+            owner_->header.committed_bank_ = owner_->transaction_header_bank_before_;
+            owner_->header.pending_bank_ = owner_->transaction_header_pending_before_;
+            owner_->header.dirty_ = owner_->transaction_header_dirty_before_;
+        } catch (...) {
+        }
+    }
+    owner_->transaction_before_.clear();
+    owner_->transaction_dirty_before_.clear();
+    owner_->transaction_active_ = false;
+    owner_ = nullptr;
+}
+
+void cfs::Volume::Transaction::accept_commit() noexcept
+{
+    if (!active_ || owner_ == nullptr) return;
+    owner_->transaction_before_.clear();
+    owner_->transaction_dirty_before_.clear();
+    owner_->transaction_active_ = false;
+    active_ = false;
+    owner_ = nullptr;
+}
+
+cfs::Volume::Transaction cfs::Volume::begin_transaction()
+{
+    if (transaction_active_) {
+        throw std::logic_error("nested CFS transactions are not supported");
+    }
+    transaction_active_ = true;
+    transaction_dirty_before_ = dirty_blocks_;
+    transaction_before_.clear();
+    transaction_header_before_ = header.logical_;
+    transaction_header_bank_before_ = header.committed_bank_;
+    transaction_header_pending_before_ = header.pending_bank_;
+    transaction_header_dirty_before_ = header.dirty_;
+    return Transaction(this);
 }
 
 void cfs::Volume::sync()
@@ -306,7 +393,7 @@ cfs::Volume::BlockLock cfs::Volume::root_guard()
 
 cfs::Volume::~Volume() noexcept
 {
-    if (sync_poisoned_ || corrupted_) return;
+    if (sync_poisoned_ || corrupted_ || transaction_active_) return;
     try {
         sync();
     } catch (std::exception & e) {

@@ -361,6 +361,7 @@ CFS_TEST(filesystem_replace_reclaims_old_file)
     const auto before = fs.do_fstat();
     CFS_CHECK_EQ(fs.do_rename("/src", "/dst", 1), 0);
     CFS_CHECK_EQ(read_file(fs, "/dst"), std::string("new"));
+    CFS_CHECK_EQ(fs.do_flush(), 0);
     const auto after = fs.do_fstat();
     CFS_CHECK(after.f_bfree > before.f_bfree);
     // Recount from reachability independently of the live allocation counter.

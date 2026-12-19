@@ -7,6 +7,7 @@
 #include "error.h"
 #include "inode.h"
 #include "journal.h"
+#include "maintenance.h"
 #include "path.h"
 #include "utils.h"
 #include "volume.h"
@@ -115,16 +116,78 @@ namespace cfs
         return -ENOENT;                         \
     } catch (no_more_free_spaces &) {           \
         return -ENOSPC;                         \
+    } catch (journal_capacity_exceeded &) {     \
+        return -ENOSPC;                         \
     } XX catch (std::exception &e) {            \
         elog(e.what(), "\n");                   \
         return -EIO;                            \
+    }
+
+    void FileSystem::commit_operation(Volume::Transaction &transaction)
+    {
+        journaling_.commit();
+        transaction.accept_commit();
+    }
+
+    int FileSystem::reclaim_before_operation(const bool force) noexcept
+    {
+        try {
+            const uint64_t total = cfs_basic_filesystem_->static_info_.data_table_end
+                - cfs_basic_filesystem_->static_info_.data_table_start;
+            uint64_t free = 0;
+            for (uint64_t i = 0; i < total; ++i) {
+                if (!block_manager_.is_allocated(i)) ++free;
+            }
+            const uint64_t reserve = std::max<uint64_t>(64, total / 4);
+            if (!force && free > reserve) return 0;
+            // Flush checksum seals and any other completed read-side work so
+            // this reclamation batch starts with a known-empty dirty set.
+            journaling_.commit();
+            if (journaling_.maximum_dirty_blocks() < 4) return 0;
+            static_cast<void>(SnapshotMaintenance(*this).reclaim_unreferenced());
+            return 0;
+        } catch (no_more_free_spaces &) {
+            return -ENOSPC;
+        } catch (journal_capacity_exceeded &) {
+            return -ENOSPC;
+        } catch (std::exception & e) {
+            elog(e.what(), "\n");
+            return -EIO;
+        } catch (...) {
+            return -EIO;
+        }
+    }
+
+    FileSystem::SpaceInfo FileSystem::space_info() noexcept
+    {
+        try {
+            const uint64_t total = cfs_basic_filesystem_->static_info_.data_table_end
+                - cfs_basic_filesystem_->static_info_.data_table_start;
+            uint64_t allocated = 0;
+            for (uint64_t i = 0; i < total; ++i) {
+                if (block_manager_.is_allocated(i)) ++allocated;
+            }
+            if (cfs_basic_filesystem_->is_unavailable()) return {};
+            const auto report = SnapshotMaintenance(*this).check();
+            const bool verified = report.snapshot_bitmap_mismatches == 0
+                && report.missing_allocations == 0;
+            return {
+                .total_blocks = total,
+                .allocated_blocks = allocated,
+                .free_blocks = total - allocated,
+                .reclaimable_blocks = verified ? report.unreferenced_blocks : 0,
+                .ownership_verified = verified,
+            };
+        } catch (...) {
+            return {};
+        }
     }
 
     int FileSystem::do_getattr(const std::string & path, struct stat *stbuf) noexcept
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -139,7 +202,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             auto [child, parents]
@@ -163,7 +226,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -198,7 +263,7 @@ namespace cfs
                 new_dentry.set_mtime(utils::get_timespec());
                 new_dentry.set_atime(utils::get_timespec());
                 new_dentry.set_ctime(utils::get_timespec());
-                journaling_.commit();
+                commit_operation(transaction);
                 return 0;
             }
 
@@ -211,7 +276,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -223,7 +290,7 @@ namespace cfs
 
             child->chown(uid, gid);
             child->set_ctime(utils::get_timespec());
-            journaling_.commit();
+            commit_operation(transaction);
             return 0;
         }
         GENERAL_CATCH()
@@ -233,7 +300,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -245,7 +314,7 @@ namespace cfs
 
             child->chmod(mode);
             child->set_ctime(utils::get_timespec());
-            journaling_.commit();
+            commit_operation(transaction);
             return 0;
         }
         GENERAL_CATCH()
@@ -255,7 +324,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -288,7 +359,7 @@ namespace cfs
                 inode.set_mtime(utils::get_timespec());
                 inode.set_atime(utils::get_timespec());
                 inode.set_ctime(utils::get_timespec());
-                journaling_.commit();
+                commit_operation(transaction);
                 return 0;
             }
 
@@ -301,8 +372,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
         GENERAL_TRY() {
+            if (const int reclaim_status = reclaim_before_operation(true); reclaim_status != 0) return reclaim_status;
             auto root = make_root_inode();
             cfs_basic_filesystem_->sync();
             return 0;
@@ -314,7 +386,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -340,7 +412,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -354,7 +426,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
         if (offset < 0) return -EINVAL;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
@@ -369,7 +441,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         if (offset < 0) return -EINVAL;
         if (size > static_cast<uint64_t>(std::numeric_limits<off_t>::max() - offset)) return -EFBIG;
         GENERAL_TRY() {
@@ -387,7 +461,7 @@ namespace cfs
                 child->set_ctime(utils::get_timespec());
             }
             const int result = static_cast<int>(child->write(buffer, size, offset));
-            journaling_.commit();
+            commit_operation(transaction);
             return result;
         }
         GENERAL_CATCH()
@@ -397,7 +471,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -408,7 +484,7 @@ namespace cfs
             child->set_atime(tv[0]);
             child->set_ctime(utils::get_timespec());
             child->set_mtime(tv[1]);
-            journaling_.commit();
+            commit_operation(transaction);
             return 0;
         }
         GENERAL_CATCH()
@@ -418,7 +494,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -447,7 +525,7 @@ namespace cfs
                 dentry.set_mtime(utils::get_timespec());
                 dentry.set_atime(utils::get_timespec());
                 dentry.set_ctime(utils::get_timespec());
-                journaling_.commit();
+                commit_operation(transaction);
                 return 0;
             }
 
@@ -460,7 +538,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -504,7 +584,7 @@ namespace cfs
                 dentry.set_mtime(utils::get_timespec());
                 dentry.set_atime(utils::get_timespec());
                 dentry.set_ctime(utils::get_timespec());
-                journaling_.commit();
+                commit_operation(transaction);
                 return 0;
             }
 
@@ -517,7 +597,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         if (size < 0) return -EINVAL;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
@@ -530,7 +612,7 @@ namespace cfs
             child->set_atime(utils::get_timespec());
             child->set_ctime(utils::get_timespec());
             child->resize(size);
-            journaling_.commit();
+            commit_operation(transaction);
             return 0;
         }
         GENERAL_CATCH()
@@ -540,7 +622,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             auto target_vpath = path::split(target);
             if (target_vpath.empty()) {
@@ -573,7 +657,7 @@ namespace cfs
                 inode.set_mtime(utils::get_timespec());
                 inode.set_atime(utils::get_timespec());
                 inode.set_ctime(utils::get_timespec());
-                journaling_.commit();
+                commit_operation(transaction);
                 return 0;
             }
 
@@ -586,7 +670,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             if (name.empty() || name == "." || name == ".." ||
                 name.find('/') != std::string::npos || name.find('\0') != std::string::npos) {
@@ -595,7 +681,7 @@ namespace cfs
             auto root = make_root_inode();
             if (root->ls().contains(name)) return -EEXIST;
             root->snapshot(name);
-            journaling_.commit();
+            commit_operation(transaction);
             return 0;
         }
         GENERAL_CATCH()
@@ -605,7 +691,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             auto root = make_root_inode();
             const auto entries = root->ls();
@@ -613,7 +701,7 @@ namespace cfs
             if (it == entries.end()) return -ENOENT;
             if (!is_snapshot_root(it->second)) return -EINVAL;
             root->revert(name);
-            journaling_.commit();
+            commit_operation(transaction);
             return 0;
         }
         GENERAL_CATCH()
@@ -623,7 +711,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             auto source_vpath = path::split(path);
             auto target_vpath = path::split(new_path);
@@ -707,7 +797,7 @@ namespace cfs
                 target_parent_inode.set_ctime(utils::get_timespec());
             }
 
-            journaling_.commit();
+            commit_operation(transaction);
             return 0;
         }
         GENERAL_CATCH()
@@ -717,7 +807,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         if (offset < 0 || length < 0) return -EINVAL;
         if (length > std::numeric_limits<off_t>::max() - offset) return -EFBIG;
         GENERAL_TRY() {
@@ -758,7 +850,7 @@ namespace cfs
                     inode.set_atime(utils::get_timespec());
                     inode.set_ctime(utils::get_timespec());
                 }
-                journaling_.commit();
+                commit_operation(transaction);
                 return 0;
             }
 
@@ -771,7 +863,7 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parents]
@@ -791,7 +883,9 @@ namespace cfs
     {
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
-        if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
+        if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
+        auto transaction = cfs_basic_filesystem_->begin_transaction();
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {
@@ -821,7 +915,7 @@ namespace cfs
                 inode.set_mtime(utils::get_timespec());
                 inode.set_atime(utils::get_timespec());
                 inode.set_ctime(utils::get_timespec());
-                journaling_.commit();
+                commit_operation(transaction);
                 return 0;
             }
 
@@ -837,16 +931,20 @@ namespace cfs
         try {
             // statfs has no errno return channel here; return zeroed statistics
             // on a poisoned volume (FUSE's statfs wrapper returns -EIO).
-            if (cfs_basic_filesystem_->is_corrupted()) return {};
+            if (cfs_basic_filesystem_->is_unavailable()) return {};
+            // Opening the active root validates its inode checksum. statfs has
+            // no errno channel here; a detected mismatch poisons the volume
+            // and is reported as zeroed statistics (FUSE statfs returns EIO).
             auto root = make_root_inode();
+            (void)root;
             const uint64_t count = cfs_basic_filesystem_->static_info_.data_table_end
                 - cfs_basic_filesystem_->static_info_.data_table_start;
             uint64_t used = 0;
             for (uint64_t i = 0; i < count; ++i) {
-                if (block_manager_.is_allocated(i)
-                    && block_attribute_.get<BlockTypeField>(i) != BlockType::CowRedundancy) {
-                    ++used;
-                }
+                // CowRedundancy is only an allocation-era hint. Until an
+                // ownership pass actually clears its bitmap bit it is not
+                // free and must not inflate available space.
+                if (block_manager_.is_allocated(i)) ++used;
             }
             struct statvfs status{};
             status.f_bsize = cfs_basic_filesystem_->static_info_.block_size;
