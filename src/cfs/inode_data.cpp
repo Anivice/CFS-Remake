@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ranges>
 #include <iostream>
+#include <limits>
 #include <tsl/hopscotch_map.h>
 
 namespace cfs
@@ -287,16 +288,26 @@ void cfs::InodeData::commit_from_linearized_block(AllocationMap descriptor)
     }
 }
 
-void cfs::InodeData::commit_from_block_descriptor(const BlockLayoutDescriptor &descriptor)
+void cfs::InodeData::resize_unblocked(const uint64_t new_size, const bool zero_growth)
 {
-    return commit_from_linearized_block(reallocate_linearized_block_by_descriptor(descriptor));
-}
-
-void cfs::InodeData::resize_unblocked(const uint64_t new_size)
-{
-    if (new_size == this->metadata->st_size) return; // skip size change if no size change is intended
-    const auto descriptor = size_to_linearized_block_descriptor(new_size);
-    commit_from_block_descriptor(descriptor);
+    const uint64_t old_size = metadata->st_size;
+    if (new_size == old_size) return;
+    auto blocks = reallocate_linearized_block_by_descriptor(size_to_linearized_block_descriptor(new_size));
+    if (zero_growth && new_size > old_size) {
+        // Only the first page can be shared with a snapshot. Fresh allocations
+        // can contain reclaimed data, so clear them before publishing the tree.
+        for (uint64_t i = old_size / block_size_; i < blocks.level3_pointers.size(); ++i) {
+            auto & [index, fresh] = blocks.level3_pointers[i];
+            const auto start = fresh ? 0 : old_size % block_size_;
+            if (!fresh) {
+                index = copy_on_write(index);
+                fresh = true;
+            }
+            const auto page = lock_page(index);
+            std::memset(page->mutable_data() + start, 0, block_size_ - start);
+        }
+    }
+    commit_from_linearized_block(std::move(blocks));
     this->metadata->st_size = static_cast<decltype(this->metadata->st_size)>(new_size);
     mark_inode_dirty();
 }
@@ -388,9 +399,13 @@ uint64_t cfs::InodeData::read(char * data, uint64_t size, const uint64_t offset)
 uint64_t cfs::InodeData::write_unblocked(const char *data, const uint64_t size, const uint64_t offset, const bool hole_write)
 {
     if (size == 0) return 0;
+    constexpr auto max_size = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (offset > max_size || size > max_size - offset) {
+        throw error::no_more_free_spaces("Write exceeds maximum file size");
+    }
     if (this->metadata->st_size < (size + offset)) {
         const auto old_ = this->metadata->st_size;
-        resize_unblocked(size + offset); // append when short
+        resize_unblocked(size + offset, false); // The write and its hole fill cover all new bytes.
         // check how much need to we append
         if (offset > old_) {
             // we have holes
@@ -491,7 +506,7 @@ uint64_t cfs::InodeData::write_unblocked(const char *data, const uint64_t size, 
 
 void cfs::InodeData::resize(const uint64_t new_size)
 {
-    resize_unblocked(new_size);
+    resize_unblocked(new_size, true);
 }
 
 void cfs::InodeData::chdev(const dev_t dev)

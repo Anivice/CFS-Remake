@@ -136,13 +136,9 @@ namespace cfs
         /// @param descriptor allocation map, generated from reallocate_linearized_block_by_descriptor() or your own
         void commit_from_linearized_block(AllocationMap descriptor);
 
-        /// basically, commit_from_linearized_block(reallocate_linearized_block_by_descriptor(desc))
-        /// @param descriptor descriptor table
-        void commit_from_block_descriptor(const BlockLayoutDescriptor & descriptor);
-
         /// resize this inode
         /// @param new_size New size
-        void resize_unblocked(uint64_t new_size);
+        void resize_unblocked(uint64_t new_size, bool zero_growth);
 
         /// write to inode data
         /// write automatically resizes when offset+size > st_size, but will not shrink

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <ranges>
 #include <vector>
@@ -354,6 +355,7 @@ namespace cfs
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
         if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (offset < 0) return -EINVAL;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -368,6 +370,8 @@ namespace cfs
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
         if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (offset < 0) return -EINVAL;
+        if (size > static_cast<uint64_t>(std::numeric_limits<off_t>::max() - offset)) return -EFBIG;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -514,6 +518,7 @@ namespace cfs
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
         if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (size < 0) return -EINVAL;
         GENERAL_TRY() {
             const auto vpath = path::split(path);
             const auto [child, parent]
@@ -713,6 +718,8 @@ namespace cfs
         const auto root_serialization_guard = cfs_basic_filesystem_->root_guard();
         (void)root_serialization_guard;
         if (cfs_basic_filesystem_->is_corrupted()) return -EIO;
+        if (offset < 0 || length < 0) return -EINVAL;
+        if (length > std::numeric_limits<off_t>::max() - offset) return -EFBIG;
         GENERAL_TRY() {
             auto vpath = path::split(path);
             if (vpath.empty()) {

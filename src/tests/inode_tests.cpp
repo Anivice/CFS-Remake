@@ -254,4 +254,52 @@ CFS_TEST(inode_data_reads_at_block_boundary_eof)
     CFS_CHECK_EQ(std::string(tail, 4), std::string("tail"));
 }
 
+CFS_TEST(inode_resize_clears_retained_tail)
+{
+    cfs::test::TempVolume disk(2 * 1024 * 1024);
+    cfs::test::VolumeStack stack(disk.path());
+    InodeData data(make_regular_inode(stack), &stack.volume, &stack.allocator, &stack.journal, &stack.attributes);
+    const auto payload = make_pattern(1024, 3);
+    data.write(payload.data(), payload.size(), 0);
+    data.resize(513);
+    data.resize(1024);
+    auto actual = payload;
+    CFS_CHECK_EQ(data.read(actual.data(), actual.size(), 0), actual.size());
+    CFS_CHECK(std::equal(actual.begin(), actual.begin() + 513, payload.begin()));
+    CFS_CHECK(std::all_of(actual.begin() + 513, actual.end(), [](char c) { return c == 0; }));
+}
+
+CFS_TEST(inode_resize_and_sparse_writes_match_byte_model)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    cfs::test::VolumeStack stack(disk.path());
+    const auto index = make_regular_inode(stack);
+    InodeData data(index, &stack.volume, &stack.allocator, &stack.journal, &stack.attributes);
+    // Simulate free pages that still contain data from an earlier allocation.
+    for (uint64_t i = index + 1; i <= index + 16; ++i) {
+        if (stack.allocator.is_allocated(i)) continue;
+        auto page = stack.volume.lock(stack.volume.static_info_.data_table_start + i);
+        std::memset(page.mutable_data(), 0x55, page.size());
+    }
+    std::vector<char> expected;
+    for (unsigned step = 0; step < 96; ++step) {
+        const auto offset = (step * 997 + 513) % 4097;
+        if (step % 3 == 0) {
+            data.resize(offset);
+            expected.resize(offset, 0);
+        } else {
+            const auto bytes = make_pattern(1 + step * 37 % 800, step);
+            CFS_CHECK_EQ(data.write(bytes.data(), bytes.size(), offset), bytes.size());
+            if (expected.size() < offset + bytes.size()) expected.resize(offset + bytes.size(), 0);
+            std::copy(bytes.begin(), bytes.end(), expected.begin() + offset);
+        }
+        std::vector<char> actual(expected.size() + 1, 0x55);
+        CFS_CHECK_EQ(data.read(actual.data(), actual.size(), 0), expected.size());
+        CFS_CHECK(std::equal(expected.begin(), expected.end(), actual.begin()));
+        CFS_CHECK_EQ(actual.back(), 0x55);
+    }
+    CFS_CHECK_THROWS(data.write("x", 1, UINT64_MAX), cfs::error::no_more_free_spaces);
+    CFS_CHECK_EQ(data.get_stat().st_size, static_cast<off_t>(expected.size()));
+}
+
 CFS_TEST_MAIN()

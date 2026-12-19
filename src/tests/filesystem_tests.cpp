@@ -401,4 +401,46 @@ CFS_TEST(filesystem_public_operations_are_serialised_by_the_root_lock)
     }
 }
 
+CFS_TEST(filesystem_regrowth_survives_reopen_and_preserves_snapshot)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    {
+        FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+        CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+        CFS_CHECK_EQ(fs.do_write("/file", "old secret", 10, 0), 10);
+        CFS_CHECK_EQ(fs.do_snapshot("before"), 0);
+        CFS_CHECK_EQ(fs.do_truncate("/file", 3), 0);
+        CFS_CHECK_EQ(fs.do_truncate("/file", 1025), 0);
+        CFS_CHECK_EQ(fs.do_flush(), 0);
+    }
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK(read_file(fs, "/file") == "old" + std::string(1022, '\0'));
+    CFS_CHECK_EQ(fs.do_rollback("before"), 0);
+    CFS_CHECK_EQ(read_file(fs, "/file"), std::string("old secret"));
+}
+
+CFS_TEST(filesystem_negative_offsets)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+    char byte{};
+    CFS_CHECK_EQ(fs.do_read("/file", &byte, 1, -1), -EINVAL);
+    CFS_CHECK_EQ(fs.do_write("/file", "x", 1, -1), -EINVAL);
+    CFS_CHECK_EQ(fs.do_truncate("/file", -1), -EINVAL);
+    CFS_CHECK_EQ(fs.do_fallocate("/file", 0644, -1, 2), -EINVAL);
+}
+
+CFS_TEST(filesystem_invalid_ranges_leave_data_unchanged)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+    CFS_CHECK_EQ(fs.do_write("/file", "abc", 3, 0), 3);
+    CFS_CHECK_EQ(fs.do_fallocate("/file", 0644, 2, -1), -EINVAL);
+    CFS_CHECK_EQ(fs.do_fallocate("/file", 0644, INT64_MAX, 1), -EFBIG);
+    CFS_CHECK_EQ(fs.do_write("/file", "x", 1, INT64_MAX), -EFBIG);
+    CFS_CHECK_EQ(read_file(fs, "/file"), std::string("abc"));
+}
+
 CFS_TEST_MAIN()
