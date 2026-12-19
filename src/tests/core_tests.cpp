@@ -159,6 +159,7 @@ CFS_TEST(utils_string_and_path_helpers)
     CFS_CHECK((cfs::utils::splitString("a b  c") == std::vector<std::string>{ "a", "b", "", "c" }));
 
     CFS_CHECK((cfs::path::split("/a/b//c/") == std::vector<std::string>{ "a", "b", "c" }));
+    CFS_CHECK((cfs::path::split("/a b/ c\t") == std::vector<std::string>{ "a b", " c\t" }));
     CFS_CHECK(cfs::path::split("/").empty());
     CFS_CHECK_EQ(cfs::path::normalize("/a/b", "../c"), std::string("/a/c"));
     CFS_CHECK_EQ(cfs::path::normalize("/a/b", "./c//d/"), std::string("/a/b/c/d/"));

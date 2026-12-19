@@ -394,7 +394,10 @@ namespace cfs
             {
                 auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
                 const auto entries = dentry.ls();
-                if (entries.find(target) == entries.end()) return -ENOENT;
+                const auto it = entries.find(target);
+                if (it == entries.end()) return -ENOENT;
+                if (is_snapshot_root(it->second)) return -EROFS;
+                if (S_ISDIR(make_child_inode<Inode>(it->second, &dentry).get_stat().st_mode)) return -EISDIR;
                 dentry.unlink(target);
                 dentry.set_mtime(utils::get_timespec());
                 dentry.set_atime(utils::get_timespec());
@@ -434,13 +437,13 @@ namespace cfs
                     return -ENOENT;
                 }
 
+                if (is_snapshot_root(ptr->second)) return -EROFS;
+
                 // check if dir is empty
                 {
                     const auto index = ptr->second;
+                    if (!S_ISDIR(make_child_inode<Inode>(index, &dentry).get_stat().st_mode)) return -ENOTDIR;
                     auto tg_inode = make_child_inode<Directory>(index, &dentry);
-                    if ((tg_inode.get_stat().st_mode & S_IFMT) != S_IFDIR) {
-                        return -ENOTDIR;
-                    }
 
                     if (!tg_inode.ls().empty()) {
                         return -ENOTEMPTY;
@@ -523,21 +526,14 @@ namespace cfs
     int FileSystem::do_snapshot(const std::string & name) noexcept
     {
         GENERAL_TRY() {
-            auto [child, parents] = deference_inode_from_path(path::split("/"));
-            const auto child_stat = child->get_stat();
-            child.reset();
-            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
-            {
-                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
-                if (const auto list = dentry.ls(); list.find(name) != list.end()) {
-                    return -EEXIST;
-                }
-
-                dentry.snapshot(name);
-                return 0;
+            if (name.empty() || name == "." || name == ".." ||
+                name.find('/') != std::string::npos || name.find('\0') != std::string::npos) {
+                return -EINVAL;
             }
-
-            return -ENOTDIR;
+            auto root = make_root_inode();
+            if (root.ls().contains(name)) return -EEXIST;
+            root.snapshot(name);
+            return 0;
         }
         GENERAL_CATCH()
     }
@@ -545,20 +541,13 @@ namespace cfs
     int FileSystem::do_rollback(const std::string & name) noexcept
     {
         GENERAL_TRY() {
-            auto [child, parents] = deference_inode_from_path(path::split("/"));
-            const auto child_stat = child->get_stat();
-            child.reset();
-            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
-            {
-                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
-                if (const auto list = dentry.ls(); list.find(name) == list.end()) {
-                    return -ENOENT;
-                }
-                dentry.revert(name);
-                return 0;
-            }
-
-            return -ENOTDIR;
+            auto root = make_root_inode();
+            const auto entries = root.ls();
+            const auto it = entries.find(name);
+            if (it == entries.end()) return -ENOENT;
+            if (!is_snapshot_root(it->second)) return -EINVAL;
+            root.revert(name);
+            return 0;
         }
         GENERAL_CATCH()
     }
@@ -571,12 +560,15 @@ namespace cfs
 
             if (target_vpath.empty() || source_vpath.empty()) return -EINVAL;
             if (source_vpath == target_vpath) return 0;
+            if (flags != 0 && flags != 1) return -EINVAL;
+            const bool into_descendant = std::ranges::starts_with(target_vpath, source_vpath);
 
             const auto source = source_vpath.back();
             source_vpath.pop_back();
             const auto target = target_vpath.back();
             target_vpath.pop_back();
 
+            bool source_is_dir;
             // Validate before mutating anything: a failed rename must leave both paths intact.
             {
                 auto [source_parent, source_parent_parents] = deference_inode_from_path(source_vpath);
@@ -585,7 +577,11 @@ namespace cfs
                 source_parent.reset();
                 auto source_parent_inode = make_child_inode<Directory>(source_parent_stat.st_ino, source_parent_parents.back().get());
                 const auto entries = source_parent_inode.ls();
-                if (entries.find(source) == entries.end()) return -ENOENT;
+                const auto it = entries.find(source);
+                if (it == entries.end()) return -ENOENT;
+                if (is_snapshot_root(it->second)) return -EROFS;
+                source_is_dir = S_ISDIR(make_child_inode<Inode>(it->second, &source_parent_inode).get_stat().st_mode);
+                if (into_descendant) return source_is_dir ? -EINVAL : -ENOTDIR;
             }
             {
                 auto [target_parent, target_parent_parents] = deference_inode_from_path(target_vpath);
@@ -594,7 +590,15 @@ namespace cfs
                 target_parent.reset();
                 auto target_parent_inode = make_child_inode<Directory>(target_parent_stat.st_ino, target_parent_parents.back().get());
                 const auto target_entries = target_parent_inode.ls();
-                if (flags == 0 && target_entries.find(target) != target_entries.end()) return -EEXIST;
+                if (const auto it = target_entries.find(target); it != target_entries.end()) {
+                    if (flags == 0) return -EEXIST;
+                    if (is_snapshot_root(it->second)) return -EROFS;
+                    const auto mode = make_child_inode<Inode>(it->second, &target_parent_inode).get_stat().st_mode;
+                    if (source_is_dir != S_ISDIR(mode)) return source_is_dir ? -ENOTDIR : -EISDIR;
+                    if (source_is_dir && !make_child_inode<Directory>(it->second, &target_parent_inode).ls().empty()) {
+                        return -ENOTEMPTY;
+                    }
+                }
             }
 
             uint64_t source_index = 0;
@@ -623,7 +627,7 @@ namespace cfs
                 } else if (flags == 1) {
                     // Default replace semantics; this is not an atomic exchange despite the old comment.
                     if (target_entries.find(target) != target_entries.end()) {
-                        target_parent_inode.erase_entry(target);
+                        target_parent_inode.unlink(target);
                     }
                 }
 

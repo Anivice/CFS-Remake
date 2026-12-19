@@ -71,18 +71,17 @@ namespace cfs
 
         deferenced_pairs_t deference_inode_from_path(vpath_t);
 
+        bool is_snapshot_root(uint64_t index)
+        {
+            return block_attribute_.get<BlockStatusField>(index) == BlockStatus::SnapshotEntryPoint;
+        }
+
         template < typename Type >
         bool is_snapshot_entry(const Type & list)
         {
             return std::ranges::any_of(list, [&](const auto & p)
             {
-                if (p == nullptr) return false;
-                if (block_attribute_.get<BlockStatusField>(p->get_stat().st_ino)
-                    == BlockStatus::SnapshotEntryPoint)
-                {
-                    return true;
-                }
-                return false;
+                return p != nullptr && is_snapshot_root(p->get_stat().st_ino);
             });
         }
 

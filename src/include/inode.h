@@ -242,13 +242,8 @@ namespace cfs
         const auto new_index = inode_construct_info_.block_manager->allocate();
         // clear inode data
         {
-            inode_construct_info_.block_attribute->clear(new_index, {
-                                                             .block_status = BlockStatus::Available,
-                                                             .block_type = BlockType::IndexNode,
-                                                             .block_type_cow = 0,
-                                                             .allocation_oom_scan_per_refresh_count = 0,
-                                                             .block_checksum = 0
-                                                         });
+            // allocate() already cleared the attributes. Count the new live inode.
+            inode_construct_info_.block_attribute->set<BlockTypeField>(new_index, BlockType::IndexNode);
             const auto new_lock = inode_construct_info_.parent_fs_governor->lock(new_index + static_info_->data_table_start);
             std::memset(new_lock.mutable_data(), 0, new_lock.size());
             const auto now = utils::get_timespec();

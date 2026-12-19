@@ -155,4 +155,55 @@ CFS_TEST(snapshot_maintenance_repairs_status_and_allocation)
     (void)inode_data_block;
 }
 
+CFS_TEST(snapshot_entry_mutations_require_maintenance)
+{
+    for (int operation = 0; operation < 4; ++operation) {
+        auto fs = make_memory_filesystem();
+        CFS_CHECK_EQ(fs->do_snapshot("snap"), 0);
+        CFS_CHECK_EQ(fs->do_mkdir("/dir", 0755), 0);
+        switch (operation) {
+        case 0: CFS_CHECK_EQ(fs->do_unlink("/snap"), -EROFS); break;
+        case 1: CFS_CHECK_EQ(fs->do_rmdir("/snap"), -EROFS); break;
+        case 2: CFS_CHECK_EQ(fs->do_rename("/snap", "/dir/sub", 0), -EROFS); break;
+        case 3: CFS_CHECK_EQ(fs->do_rename("/dir", "/snap", 1), -EROFS); break;
+        }
+        CFS_CHECK_EQ(SnapshotMaintenance(*fs).delete_snapshot("snap"), 0);
+        cfs::stat st{};
+        CFS_CHECK_EQ(fs->do_getattr("/dir", &st), 0);
+    }
+}
+
+CFS_TEST(snapshot_rollback_requires_snapshot)
+{
+    auto fs = make_memory_filesystem();
+    CFS_CHECK_EQ(fs->do_mkdir("/dir", 0755), 0);
+    CFS_CHECK_EQ(fs->do_rollback("dir"), -EINVAL);
+    cfs::stat st{};
+    CFS_CHECK_EQ(fs->do_getattr("/dir", &st), 0);
+}
+
+CFS_TEST(snapshot_names_are_single_path_components)
+{
+    for (const auto & name : {"", ".", "..", "bad/name"}) {
+        auto fs = make_memory_filesystem();
+        CFS_CHECK_EQ(fs->do_snapshot(name), -EINVAL);
+    }
+}
+
+CFS_TEST(snapshot_rejects_embedded_null)
+{
+    auto fs = make_memory_filesystem();
+    CFS_CHECK_EQ(fs->do_snapshot(std::string("a\0b", 3)), -EINVAL);
+}
+
+CFS_TEST(snapshot_maintenance_counts_new_inodes)
+{
+    auto fs = make_memory_filesystem();
+    CFS_CHECK_EQ(fs->do_mkdir("/dir", 0755), 0);
+    CFS_CHECK_EQ(fs->do_create("/dir/file", 0644), 0);
+    const auto stats = fs->do_fstat();
+    const auto report = SnapshotMaintenance(*fs).check();
+    CFS_CHECK_EQ(stats.f_blocks - stats.f_bfree, report.reachable_blocks);
+}
+
 CFS_TEST_MAIN()

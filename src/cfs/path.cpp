@@ -1,15 +1,12 @@
 #include "path.h"
 
 #include <filesystem>
-#include <sstream>
 
 namespace cfs::path
 {
     std::vector<std::string> split(const std::string &path) noexcept
     {
         std::vector<std::string> result;
-        std::stringstream ss(path);
-        char c;
         std::string buf;
         auto commit = [&] {
             if (buf.empty()) return;
@@ -25,7 +22,7 @@ namespace cfs::path
             result.push_back(buf);
             buf.clear();
         };
-        while (ss >> c)
+        for (const char c : path)
         {
             if (c == '/') { commit(); continue; }
             buf += c;

@@ -128,6 +128,9 @@ CFS_TEST(filesystem_rmdir_requires_an_empty_directory)
     CFS_CHECK_EQ(fs.do_mkdir("/dir", 0755), 0);
     CFS_CHECK_EQ(fs.do_create("/dir/file", 0644), 0);
     CFS_CHECK_EQ(fs.do_rmdir("/dir"), -ENOTEMPTY);
+    CFS_CHECK_EQ(fs.do_rmdir("/dir/file"), -ENOTDIR);
+    CFS_CHECK_EQ(fs.do_rename("/dir/file", "/dir", 1), -EISDIR);
+    CFS_CHECK_EQ(fs.do_rename("/dir/file", "/dir/file/sub", 1), -ENOTDIR);
     CFS_CHECK_EQ(fs.do_unlink("/dir/file"), 0);
     CFS_CHECK_EQ(fs.do_rmdir("/dir"), 0);
     cfs::stat metadata{};
@@ -263,6 +266,105 @@ CFS_TEST(filesystem_state_survives_reopen)
         CFS_CHECK_EQ(fs.do_readdir("/dir", entries), 0);
         CFS_CHECK(contains(entries, "file"));
     }
+}
+
+CFS_TEST(filesystem_snapshot_protection_survives_reopen)
+{
+    for (int operation = 0; operation < 5; ++operation) {
+        cfs::test::TempVolume disk(8 * 1024 * 1024);
+        {
+            FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+            CFS_CHECK_EQ(fs.do_snapshot("saved"), 0);
+            CFS_CHECK_EQ(fs.do_mkdir("/live", 0755), 0);
+            switch (operation) {
+            case 0: fs.do_unlink("/saved"); break;
+            case 1: fs.do_rmdir("/saved"); break;
+            case 2: fs.do_rename("/saved", "/live/sub", 0); break;
+            case 3: fs.do_rename("/live", "/saved", 1); break;
+            case 4: fs.do_rollback("live"); break;
+            }
+        }
+        FileSystem reopened(std::make_unique<MmapVolume>(disk.path()));
+        cfs::stat st{};
+        CFS_CHECK_EQ(reopened.do_getattr("/live", &st), 0);
+        CFS_CHECK_EQ(reopened.do_getattr("/live/sub", &st), -ENOENT);
+        CFS_CHECK_EQ(SnapshotMaintenance(reopened).delete_snapshot("saved"), 0);
+    }
+}
+
+CFS_TEST(filesystem_names_round_trip)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    {
+        FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+        CFS_CHECK_EQ(fs.do_create("/a b", 0644), 0);
+        CFS_CHECK_EQ(fs.do_write("/a b", "x", 1, 0), 1);
+        CFS_CHECK_EQ(fs.do_create("/ab", 0644), 0);
+        CFS_CHECK_EQ(fs.do_snapshot("my copy"), 0);
+        fs.do_snapshot("bad/name");
+    }
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK_EQ(read_file(fs, "/my copy/a b"), std::string("x"));
+    CFS_CHECK_EQ(read_file(fs, "/ab"), std::string());
+    std::vector<std::string> entries;
+    CFS_CHECK_EQ(fs.do_readdir("/", entries), 0);
+    CFS_CHECK(!contains(entries, "bad/name"));
+}
+
+CFS_TEST(filesystem_rename_into_descendant_preserves_tree)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    {
+        FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+        CFS_CHECK_EQ(fs.do_mkdir("/a", 0755), 0);
+        CFS_CHECK_EQ(fs.do_mkdir("/a/b", 0755), 0);
+        CFS_CHECK_EQ(fs.do_rename("/a", "/a/b/c", 1), -EINVAL);
+    }
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    cfs::stat st{};
+    CFS_CHECK_EQ(fs.do_getattr("/a/b", &st), 0);
+}
+
+CFS_TEST(filesystem_nonempty_directories_cannot_be_discarded)
+{
+    for (bool rename : {false, true}) {
+        cfs::test::TempVolume disk(8 * 1024 * 1024);
+        {
+            FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+            CFS_CHECK_EQ(fs.do_mkdir("/src", 0755), 0);
+            CFS_CHECK_EQ(fs.do_mkdir("/dst", 0755), 0);
+            CFS_CHECK_EQ(fs.do_create("/dst/file", 0644), 0);
+            CFS_CHECK_EQ(fs.do_write("/dst/file", "keep", 4, 0), 4);
+            if (rename) {
+                CFS_CHECK_EQ(fs.do_rename("/src", "/dst", 1), -ENOTEMPTY);
+            } else {
+                CFS_CHECK_EQ(fs.do_unlink("/dst"), -EISDIR);
+            }
+        }
+        FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+        CFS_CHECK_EQ(read_file(fs, "/dst/file"), std::string("keep"));
+        cfs::stat st{};
+        CFS_CHECK_EQ(fs.do_getattr("/src", &st), 0);
+    }
+}
+
+CFS_TEST(filesystem_replace_reclaims_old_file)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(std::make_unique<MmapVolume>(disk.path()));
+    CFS_CHECK_EQ(fs.do_create("/src", 0644), 0);
+    CFS_CHECK_EQ(fs.do_create("/dst", 0644), 0);
+    CFS_CHECK_EQ(fs.do_write("/dst", "old", 3, 0), 3);
+    CFS_CHECK_EQ(fs.do_write("/src", "new", 3, 0), 3);
+    const auto before = fs.do_fstat();
+    CFS_CHECK_EQ(fs.do_rename("/src", "/dst", 1), 0);
+    CFS_CHECK_EQ(read_file(fs, "/dst"), std::string("new"));
+    const auto after = fs.do_fstat();
+    CFS_CHECK(after.f_bfree > before.f_bfree);
+    // Recount from reachability independently of the live allocation counter.
+    const auto report = SnapshotMaintenance(fs).repair();
+    CFS_CHECK_EQ(report.missing_allocations, std::uint64_t(0));
+    CFS_CHECK_EQ(fs.do_fstat().f_bfree, after.f_bfree);
 }
 
 CFS_TEST_MAIN()
