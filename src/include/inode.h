@@ -11,9 +11,11 @@ make_simple_error_class(cannot_initialize_non_dentry_on_dentry_inodes)
 namespace cfs
 {
     class Directory; /// directory entry
+    class SnapshotMaintenance;
 
     /// inode
     class Inode {
+        friend class SnapshotMaintenance;
     protected:
         struct {
             Volume * parent_fs_governor;
@@ -167,7 +169,12 @@ namespace cfs
     };
 
     class Directory : public Inode {
+        friend class SnapshotMaintenance;
     private:
+        /// Mark every block reachable from this directory tree into @p bits.
+        /// Snapshot entries are treated as separate owners and are not entered.
+        void collect_reachable_unblocked(std::vector<uint8_t> & bits);
+
         /// create an inode under current dentry
         /// @param name Inode dentry name
         /// @return New inode
@@ -238,7 +245,6 @@ namespace cfs
                                                              .block_type = BlockType::IndexNode,
                                                              .block_type_cow = 0,
                                                              .allocation_oom_scan_per_refresh_count = 0,
-                                                             .index_node_referencing_number = 1,
                                                              .block_checksum = 0
                                                          });
             const auto new_lock = inode_construct_info_.parent_fs_governor->lock(new_index + static_info_->data_table_start);

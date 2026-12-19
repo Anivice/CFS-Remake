@@ -19,7 +19,6 @@ utils::OptionSpecList mountMainArgument = {
     { .short_name = 'p', .long_name = "path",       .argument_required = true,  .description = "Path to CFS archive file" },
     { .short_name = 'f', .long_name = "fuse",       .argument_required = true,  .description = "Fuse arguments" },
     { .short_name = 'e', .long_name = "endpoint",   .argument_required = true,  .description = "Mount endpoint" },
-    { .short_name = -1,  .long_name = "nocow",      .argument_required = false, .description = "Disable Copy-On-Write" },
 };
 
 extern "C" struct snapshot_ioctl_msg {
@@ -30,7 +29,6 @@ extern "C" struct snapshot_ioctl_msg {
 
 #define SNAPSHOT_CREATE      (0)
 #define SNAPSHOT_ROLLBACKTO  (1)
-#define SNAPSHOT_DELETE      (2)
 
 inline void set_thread_name(const char * name)
 {
@@ -181,8 +179,6 @@ static int fuse_do_ioctl(const char *, const unsigned int cmd, void *,
             return cfs_entity_ptr->do_snapshot(msg->snapshot_name);
         } else if (msg->action == SNAPSHOT_ROLLBACKTO) {
             return cfs_entity_ptr->do_rollback(msg->snapshot_name);
-        } else if (msg->action == SNAPSHOT_DELETE) {
-            return cfs_entity_ptr->do_cleanup(msg->snapshot_name);
         }
     }
 
@@ -364,7 +360,6 @@ int mount_main(int argc, char **argv)
         char ** d_fuse_argv = fuse_argv.get();
 
         cfs_entity_ptr = std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MmapVolume>(parsed.at("path")));
-        if (parsed.contains("nocow")) cfs_entity_ptr->set_nocow();
         return fuse_redirect(d_fuse_argc, d_fuse_argv);
     }
     catch (const std::exception & e)

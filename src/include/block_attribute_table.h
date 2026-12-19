@@ -19,7 +19,6 @@ class Journal;
     class BlockTypeField { };      // => BlockType
     class BlockTypeCowField { };
     class OomScanCountField { };
-    class RefCountField { }; // Max 0xFFFF (65535) depth of snapshots
     class BlockChecksumField { };
 
     class BlockAttributeTable {
@@ -83,7 +82,6 @@ class Journal;
             || std::is_same_v<Type, BlockTypeField>
             || std::is_same_v<Type, BlockTypeCowField>
             || std::is_same_v<Type, OomScanCountField>
-            || std::is_same_v<Type, RefCountField>
             || std::is_same_v<Type, BlockChecksumField>)
         uint32_t get(uint64_t index);
 
@@ -92,7 +90,6 @@ class Journal;
             || std::is_same_v<Type, BlockTypeField>
             || std::is_same_v<Type, BlockTypeCowField>
             || std::is_same_v<Type, OomScanCountField>
-            || std::is_same_v<Type, RefCountField>
             || std::is_same_v<Type, BlockChecksumField>)
         void set(uint64_t index, uint32_t value);
 
@@ -106,24 +103,20 @@ class Journal;
             || std::is_same_v<Type1, BlockTypeField>
             || std::is_same_v<Type1, BlockTypeCowField>
             || std::is_same_v<Type1, OomScanCountField>
-            || std::is_same_v<Type1, RefCountField>
             || std::is_same_v<Type1, BlockChecksumField>
             || std::is_same_v<Type2, BlockStatusField>
             || std::is_same_v<Type2, BlockTypeField>
             || std::is_same_v<Type2, BlockTypeCowField>
             || std::is_same_v<Type2, OomScanCountField>
-            || std::is_same_v<Type2, RefCountField>
             || std::is_same_v<Type2, BlockChecksumField>)
         void move(uint64_t index);
 
         template < typename Type >
-        requires (std::is_same_v<Type, OomScanCountField>
-            || std::is_same_v<Type, RefCountField>)
+        requires (std::is_same_v<Type, OomScanCountField>)
         void inc(uint64_t index, uint32_t value = 1);
 
         template < typename Type >
-        requires (std::is_same_v<Type, OomScanCountField>
-            || std::is_same_v<Type, RefCountField>)
+        requires (std::is_same_v<Type, OomScanCountField>)
         void dec(uint64_t index, uint32_t value = 1);
 
         void clear(const uint64_t index, const BlockAttribute & value = { })
@@ -139,7 +132,6 @@ class Journal;
         || std::is_same_v<Type, BlockTypeField>
         || std::is_same_v<Type, BlockTypeCowField>
         || std::is_same_v<Type, OomScanCountField>
-        || std::is_same_v<Type, RefCountField>
         || std::is_same_v<Type, BlockChecksumField>)
     uint32_t BlockAttributeTable::get(const uint64_t index)
     {
@@ -155,9 +147,6 @@ class Journal;
         else if constexpr (std::is_same_v<Type, OomScanCountField>) {
             return lock(index)->allocation_oom_scan_per_refresh_count;
         }
-        else if constexpr (std::is_same_v<Type, RefCountField>) {
-            return lock(index)->index_node_referencing_number;
-        }
         else if constexpr (std::is_same_v<Type, BlockChecksumField>) {
             return lock(index)->block_checksum;
         }
@@ -172,7 +161,6 @@ class Journal;
     || std::is_same_v<Type, BlockTypeField>
     || std::is_same_v<Type, BlockTypeCowField>
     || std::is_same_v<Type, OomScanCountField>
-    || std::is_same_v<Type, RefCountField>
     || std::is_same_v<Type, BlockChecksumField>)
     void BlockAttributeTable::set(const uint64_t index, const uint32_t value)
     {
@@ -199,9 +187,6 @@ class Journal;
         else if constexpr (std::is_same_v<Type, OomScanCountField>) {
             lock_->allocation_oom_scan_per_refresh_count = value;
         }
-        else if constexpr (std::is_same_v<Type, RefCountField>) {
-            lock_->index_node_referencing_number = value;
-        }
         else if constexpr (std::is_same_v<Type, BlockChecksumField>) {
             lock_->block_checksum = value;
         }
@@ -216,13 +201,11 @@ class Journal;
     || std::is_same_v<Type1, BlockTypeField>
     || std::is_same_v<Type1, BlockTypeCowField>
     || std::is_same_v<Type1, OomScanCountField>
-    || std::is_same_v<Type1, RefCountField>
     || std::is_same_v<Type1, BlockChecksumField>
     || std::is_same_v<Type2, BlockStatusField>
     || std::is_same_v<Type2, BlockTypeField>
     || std::is_same_v<Type2, BlockTypeCowField>
     || std::is_same_v<Type2, OomScanCountField>
-    || std::is_same_v<Type2, RefCountField>
     || std::is_same_v<Type2, BlockChecksumField>)
     void BlockAttributeTable::move(const uint64_t index)
     {
@@ -243,9 +226,6 @@ class Journal;
         else if constexpr (std::is_same_v<Type1, OomScanCountField>) {
             val = lock_->allocation_oom_scan_per_refresh_count;
         }
-        else if constexpr (std::is_same_v<Type1, RefCountField>) {
-            val = lock_->index_node_referencing_number;
-        }
         else if constexpr (std::is_same_v<Type1, BlockChecksumField>) {
             val = lock_->block_checksum;
         }
@@ -265,9 +245,6 @@ class Journal;
         else if constexpr (std::is_same_v<Type2, OomScanCountField>) {
             lock_->allocation_oom_scan_per_refresh_count = val ;
         }
-        else if constexpr (std::is_same_v<Type2, RefCountField>) {
-            lock_->index_node_referencing_number = val ;
-        }
         else if constexpr (std::is_same_v<Type2, BlockChecksumField>) {
             lock_->block_checksum = val ;
         }
@@ -277,8 +254,7 @@ class Journal;
     }
 
     template<typename Type>
-    requires (std::is_same_v<Type, OomScanCountField>
-        || std::is_same_v<Type, RefCountField>)
+    requires (std::is_same_v<Type, OomScanCountField>)
     void BlockAttributeTable::inc(const uint64_t index, const uint32_t value)
     {
         const auto lock_ = lock(index);
@@ -287,18 +263,13 @@ class Journal;
                 lock_->allocation_oom_scan_per_refresh_count += value;
             }
         }
-        else if constexpr (std::is_same_v<Type, RefCountField>) {
-            cfs_assert_simple((lock_->index_node_referencing_number + value) < 0x1FFFF); // 17 bits
-            lock_->index_node_referencing_number += value;
-        }
         else {
             // already guarded in requires
         }
     }
 
     template<typename Type>
-    requires (std::is_same_v<Type, OomScanCountField>
-        || std::is_same_v<Type, RefCountField>)
+    requires (std::is_same_v<Type, OomScanCountField>)
     void BlockAttributeTable::dec(const uint64_t index, const uint32_t value)
     {
         const auto lock_ = lock(index);
@@ -306,11 +277,6 @@ class Journal;
             lock_->allocation_oom_scan_per_refresh_count =
                 lock_->allocation_oom_scan_per_refresh_count > value
                     ? lock_->allocation_oom_scan_per_refresh_count - value : 0;
-        }
-        else if constexpr (std::is_same_v<Type, RefCountField>) {
-            lock_->index_node_referencing_number =
-                lock_->index_node_referencing_number > value
-                    ? lock_->index_node_referencing_number - value : 0;
         }
         else {
             // already guarded in requires

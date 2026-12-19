@@ -563,27 +563,6 @@ namespace cfs
         GENERAL_CATCH()
     }
 
-    int FileSystem::do_cleanup(const std::string &name) noexcept
-    {
-        GENERAL_TRY() {
-            auto [child, parents] = deference_inode_from_path(path::split("/"));
-            const auto child_stat = child->get_stat();
-            child.reset();
-            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
-            {
-                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
-                if (const auto list = dentry.ls(); list.find(name) == list.end()) {
-                    return -ENOENT;
-                }
-                dentry.delete_snapshot(name);
-                return 0;
-            }
-
-            return -ENOTDIR;
-        }
-        GENERAL_CATCH()
-    }
-
     int FileSystem::do_rename(const std::string &path, const std::string &new_path, int flags) noexcept
     {
         GENERAL_TRY() {

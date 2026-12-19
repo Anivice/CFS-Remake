@@ -37,7 +37,6 @@ uint64_t cfs::BlockAllocator::allocate()
             .block_type = BlockType::CowRedundancy,
             .block_type_cow = 0,
             .allocation_oom_scan_per_refresh_count = 0,
-            .index_node_referencing_number = 1,
             .block_checksum = 0
         });
     };
@@ -84,7 +83,7 @@ uint64_t cfs::BlockAllocator::allocate()
                 if (bitmap_->get_bit(i))
                 {
                     if (const auto attr = block_attribute_->get(i);
-                        attr.block_type == BlockType::CowRedundancy || attr.index_node_referencing_number == 0)
+                        attr.block_type == BlockType::CowRedundancy)
                     {
                         const auto refresh = block_attribute_->get<OomScanCountField>(i);
                         if (oldest < refresh) oldest = refresh;
@@ -139,11 +138,9 @@ void cfs::BlockAllocator::deallocate(const uint64_t index)
     CFS_TRANSACTION(journal_, success, GlobalTransaction_DeallocateBlock, index);
 
     const auto attr = block_attribute_->get(index);
-    if (attr.block_status == BlockStatus::Available && attr.index_node_referencing_number <= 1) {
+    if (attr.block_status == BlockStatus::Available) {
         block_attribute_->move<BlockTypeField, BlockTypeCowField>(index);
         block_attribute_->set<BlockTypeField>(index, BlockType::CowRedundancy);
-    } else {
-        block_attribute_->dec<RefCountField>(index);
     }
     success = true;
 }

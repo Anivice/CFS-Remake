@@ -17,8 +17,11 @@
 
 namespace cfs
 {
+    class SnapshotMaintenance;
+
     class FileSystem {
         friend class Shell;
+        friend class SnapshotMaintenance;
 
     private:
         std::unique_ptr<Volume> cfs_basic_filesystem_;
@@ -28,8 +31,6 @@ namespace cfs
         BlockAllocator block_manager_;
 
     public:
-        void set_nocow() { cfs_basic_filesystem_->global_control_flags.store({ .no_pointer_and_storage_cow = 1 }); }
-
         /// Build the file system on an already initialized Volume. Ownership of
         /// the Volume is transferred to the FileSystem; the concrete storage is
         /// chosen by the caller (memory, mmap or a custom VolumeStorage).
@@ -215,11 +216,6 @@ namespace cfs
         /// @param name snapshot name
         /// @return 0 means good, negative + errno means error
         int do_rollback(const std::string & name) noexcept;
-
-        /// Remove a snapshot
-        /// @param name snapshot name
-        /// @return 0 means good, negative + errno means error
-        int do_cleanup(const std::string & name) noexcept;
 
         /// Relink an inode
         /// @param path Old path

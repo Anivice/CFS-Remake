@@ -148,6 +148,7 @@ add_library(cfs_core STATIC
         src/cfs/volume.cpp                      src/include/volume.h
         src/include/volume_storage.h
         src/cfs/format.cpp                      src/include/format.h
+        src/cfs/maintenance.cpp                 src/include/maintenance.h
         src/cfs/inode_data.cpp                  src/include/inode_data.h
         src/cfs/inode.cpp                       src/include/inode.h
         src/cfs/filesystem.cpp                  src/include/filesystem.h

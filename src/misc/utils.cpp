@@ -388,6 +388,11 @@ uint64_t cfs::utils::arithmetic::hash64(const uint8_t *data, const size_t length
     return CRC64::ECMA::calc(data, length);
 }
 
+uint32_t cfs::utils::arithmetic::hash22(const uint8_t *data, const size_t length) noexcept
+{
+    return static_cast<uint32_t>(CRC64::ECMA::calc(data, length) & 0x3FFFFFu);
+}
+
 uint8_t cfs::utils::arithmetic::hash5(const uint8_t *data, const size_t length) noexcept
 {
     const uint8_t checksum = CRC8::CDMA2000::calc(data, length);

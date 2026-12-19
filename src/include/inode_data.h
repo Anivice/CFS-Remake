@@ -207,6 +207,10 @@ namespace cfs
         void set_ctime(timespec st_ctim);   // change st_ctim
         void set_mtime(timespec st_mtim);   // change st_mtim
 
+        /// List every data-region block owned by this inode: the inode block,
+        /// pointer blocks and data blocks.  Used by snapshot ownership scans.
+        [[nodiscard]] std::vector<uint64_t> referenced_blocks();
+
         /// get struct stat
         [[nodiscard]] stat get_stat ();
 

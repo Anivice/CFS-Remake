@@ -299,10 +299,9 @@ CFS_TEST(attributes_fresh_root_and_fields)
     const BlockAttribute root = stack.attributes.get(0);
     CFS_CHECK_EQ(root.block_status, uint32_t(BlockStatus::Available));
     CFS_CHECK_EQ(root.block_type, uint32_t(BlockType::IndexNode));
-    CFS_CHECK_EQ(root.index_node_referencing_number, uint32_t(1));
     {
         auto root_data = stack.volume.lock(stack.volume.static_info_.data_table_start);
-        CFS_CHECK_EQ(root.block_checksum, uint32_t(cfs::utils::arithmetic::hash5(
+        CFS_CHECK_EQ(root.block_checksum, uint32_t(cfs::utils::arithmetic::hash22(
             reinterpret_cast<const uint8_t *>(root_data.data()), root_data.size())));
     }
 
@@ -311,14 +310,12 @@ CFS_TEST(attributes_fresh_root_and_fields)
     stack.attributes.set<BlockTypeField>(5, BlockType::PointerBlock);
     stack.attributes.set<BlockTypeCowField>(5, BlockType::IndexNode);
     stack.attributes.set<OomScanCountField>(5, 9);
-    stack.attributes.set<RefCountField>(5, 1234);
     stack.attributes.set<BlockChecksumField>(5, 17);
     const BlockAttribute attr = stack.attributes.get(5);
     CFS_CHECK_EQ(attr.block_status, uint32_t(BlockStatus::SnapshotEntryPoint));
     CFS_CHECK_EQ(attr.block_type, uint32_t(BlockType::PointerBlock));
     CFS_CHECK_EQ(attr.block_type_cow, uint32_t(BlockType::IndexNode));
     CFS_CHECK_EQ(attr.allocation_oom_scan_per_refresh_count, uint32_t(9));
-    CFS_CHECK_EQ(attr.index_node_referencing_number, uint32_t(1234));
     CFS_CHECK_EQ(attr.block_checksum, uint32_t(17));
 
     stack.attributes.move<BlockTypeField, BlockTypeCowField>(5);
@@ -329,12 +326,6 @@ CFS_TEST(attributes_increment_decrement_limits)
 {
     cfs::test::TempVolume disk(1024 * 1024);
     cfs::test::VolumeStack stack(disk.path());
-
-    stack.attributes.set<RefCountField>(7, 3);
-    stack.attributes.inc<RefCountField>(7, 2);
-    CFS_CHECK_EQ(stack.attributes.get<RefCountField>(7), uint32_t(5));
-    stack.attributes.dec<RefCountField>(7, 10);
-    CFS_CHECK_EQ(stack.attributes.get<RefCountField>(7), uint32_t(0));
 
     stack.attributes.set<OomScanCountField>(7, 12);
     stack.attributes.inc<OomScanCountField>(7, 5);
@@ -347,7 +338,6 @@ CFS_TEST(attributes_dump_matches_get)
 {
     cfs::test::TempVolume disk(1024 * 1024);
     cfs::test::VolumeStack stack(disk.path());
-    stack.attributes.set<RefCountField>(3, 555);
     stack.attributes.set<BlockChecksumField>(7, 21);
 
     const auto bytes = stack.attributes.dump();
@@ -361,7 +351,6 @@ CFS_TEST(attributes_dump_matches_get)
         if (raw != 0) any_non_zero = true;
         const BlockAttribute expected = stack.attributes.get(i);
         CFS_CHECK_EQ(attr.block_type, expected.block_type);
-        CFS_CHECK_EQ(attr.index_node_referencing_number, expected.index_node_referencing_number);
         CFS_CHECK_EQ(attr.block_checksum, expected.block_checksum);
     }
     CFS_CHECK(any_non_zero);
@@ -377,14 +366,14 @@ CFS_TEST(attributes_concurrent_disjoint_updates)
         threads.emplace_back([&stack, t, limit] {
             for (uint64_t i = t; i < limit; i += 4) {
                 const auto value = static_cast<uint32_t>(1000 + i);
-                stack.attributes.set<RefCountField>(i, value);
-                CFS_CHECK_EQ(stack.attributes.get<RefCountField>(i), value);
+                stack.attributes.set<BlockChecksumField>(i, value);
+                CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(i), value);
             }
         });
     }
     for (auto & thread : threads) thread.join();
     for (uint64_t i = 0; i < limit; ++i) {
-        CFS_CHECK_EQ(stack.attributes.get<RefCountField>(i), uint32_t(1000 + i));
+        CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(i), uint32_t(1000 + i));
     }
 }
 
@@ -461,7 +450,7 @@ CFS_TEST(allocator_allocates_distinct_unused_blocks)
     CFS_CHECK(stack.allocator.is_allocated(first));
     CFS_CHECK(stack.allocator.is_allocated(second));
     CFS_CHECK_EQ(stack.allocator.dump_bitmap().size(), (count + 7) / 8);
-    CFS_CHECK_EQ(stack.attributes.get<RefCountField>(first), uint32_t(1));
+    CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(first), uint32_t(0));
 }
 
 CFS_TEST(allocator_reports_exhaustion)
@@ -486,19 +475,21 @@ CFS_TEST(allocator_reports_exhaustion)
     CFS_CHECK_EQ(allocated + 1, count); // block 0 belongs to the root inode
 }
 
-CFS_TEST(allocator_deallocate_respects_reference_counts)
+CFS_TEST(allocator_deallocate_marks_unfrozen_block_recyclable)
 {
     cfs::test::TempVolume disk(2 * 1024 * 1024);
     cfs::test::VolumeStack stack(disk.path());
     const uint64_t block = stack.allocator.allocate();
     stack.attributes.set<BlockTypeField>(block, BlockType::StorageBlock);
-    stack.attributes.set<RefCountField>(block, 2);
-    stack.allocator.deallocate(block);
-    CFS_CHECK_EQ(stack.attributes.get<BlockTypeField>(block), uint32_t(BlockType::StorageBlock));
-    CFS_CHECK_EQ(stack.attributes.get<RefCountField>(block), uint32_t(1));
     stack.allocator.deallocate(block);
     CFS_CHECK_EQ(stack.attributes.get<BlockTypeField>(block), uint32_t(BlockType::CowRedundancy));
     CFS_CHECK_EQ(stack.attributes.get<BlockTypeCowField>(block), uint32_t(BlockType::StorageBlock));
+
+    // A block frozen by a snapshot is not made recyclable by an active reference drop.
+    stack.attributes.set<BlockTypeField>(block, BlockType::StorageBlock);
+    stack.attributes.set<BlockStatusField>(block, BlockStatus::SnapshotBlock);
+    stack.allocator.deallocate(block);
+    CFS_CHECK_EQ(stack.attributes.get<BlockTypeField>(block), uint32_t(BlockType::StorageBlock));
 }
 
 CFS_TEST(allocator_concurrent_allocations_are_unique)

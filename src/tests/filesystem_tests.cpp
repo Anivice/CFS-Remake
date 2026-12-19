@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "filesystem.h"
+#include "maintenance.h"
 #include "utils.h"
 
 using namespace cfs;
@@ -194,12 +195,12 @@ CFS_TEST(filesystem_fallocate_symlink_and_statfs)
     CFS_CHECK_EQ(fs.do_readdir("/sparse", entries), -ENOTDIR);
 }
 
-CFS_TEST(filesystem_snapshot_creation_and_cleanup_errors)
+CFS_TEST(filesystem_snapshot_creation_and_rollback_errors)
 {
     cfs::test::TempVolume disk(8 * 1024 * 1024);
     FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
     CFS_CHECK_EQ(fs.do_rollback("missing"), -ENOENT);
-    CFS_CHECK_EQ(fs.do_cleanup("missing"), -ENOENT);
+    CFS_CHECK_EQ(SnapshotMaintenance(fs).delete_snapshot("missing"), -ENOENT);
     CFS_CHECK_EQ(fs.do_snapshot("s1"), 0);
     CFS_CHECK_EQ(fs.do_snapshot("s1"), -EEXIST);
     std::vector<std::string> entries;
@@ -235,7 +236,7 @@ CFS_TEST(filesystem_snapshot_cleanup)
     CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
     CFS_CHECK_EQ(fs.do_write("/file", "data", 4, 0), 4);
     CFS_CHECK_EQ(fs.do_snapshot("snap"), 0);
-    CFS_CHECK_EQ(fs.do_cleanup("snap"), 0);
+    CFS_CHECK_EQ(SnapshotMaintenance(fs).delete_snapshot("snap"), 0);
     cfs::stat metadata{};
     CFS_CHECK_EQ(fs.do_getattr("/snap", &metadata), -ENOENT);
     CFS_CHECK_EQ(read_file(fs, "/file"), std::string("data"));

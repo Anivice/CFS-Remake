@@ -37,12 +37,6 @@ namespace cfs
     class Volume
     {
     public:
-        struct ControlFlags {
-            uint64_t no_pointer_and_storage_cow:1; // disable root CoW, storage CoW, and all kinds of snapshots
-            uint64_t _reserved_:63;
-        };
-
-        std::atomic < ControlFlags > global_control_flags;
         class BlockLockTable {
         public:
             const uint64_t blocks_ = 0;

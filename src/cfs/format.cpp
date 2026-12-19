@@ -243,8 +243,7 @@ void cfs::make_cfs(const std::string &path_to_block_file, const uint64_t block_s
         .block_type = BlockType::IndexNode,
         .block_type_cow = 0,
         .allocation_oom_scan_per_refresh_count = 0,
-        .index_node_referencing_number = 1,
-        .block_checksum = utils::arithmetic::hash5(reinterpret_cast<const uint8_t *>(root.data()), root.size()),
+        .block_checksum = utils::arithmetic::hash22(reinterpret_cast<const uint8_t *>(root.data()), root.size()),
     });
     ilog("done.\n");
     ilog("CFS format complete\n");

@@ -55,6 +55,12 @@ namespace cfs::utils
         /// @return 5 bit checksum of the provided data
         [[nodiscard]] uint8_t hash5(const uint8_t * data, size_t length) noexcept;
 
+        /// Hash a set of data
+        /// @param data Address of the data array
+        /// @param length Data length
+        /// @return 22 bit checksum of the provided data
+        [[nodiscard]] uint32_t hash22(const uint8_t * data, size_t length) noexcept;
+
         template < typename Type >
         concept PODType = std::is_standard_layout_v<Type> && std::is_trivial_v<Type>;
 

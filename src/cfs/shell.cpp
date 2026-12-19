@@ -64,8 +64,7 @@ std::string print_attribute(const uint32_t val)
     ss << "\n";
 
     ss << "     Age:                " << std::dec << attr.allocation_oom_scan_per_refresh_count << " cycles\n";
-    ss << "     Index referenced:   " << std::dec << attr.index_node_referencing_number << "\n";
-    ss << "     HASH5:              " << std::hex << std::setw(2) << std::setfill('0') << attr.block_checksum << "\n";
+    ss << "     CHECKSUM22:         " << std::hex << std::setw(6) << std::setfill('0') << attr.block_checksum << "\n";
     return ss.str();
 }
 
@@ -302,7 +301,7 @@ namespace cfs
             if (fs_.mirrored_bitmap_.get_bit(i))
             {
                 auto pg = fs_.cfs_basic_filesystem_->lock(i + fs_.cfs_basic_filesystem_->static_info_.data_table_start);
-                const uint8_t checksum = cfs::utils::arithmetic::hash5((uint8_t*)pg.data(), pg.size());
+                const uint32_t checksum = cfs::utils::arithmetic::hash22(reinterpret_cast<const uint8_t *>(pg.data()), pg.size());
                 if (const auto comp = fs_.block_attribute_.get<BlockChecksumField>(i); comp != checksum) {
                     putc(2);
                 } else {
@@ -694,15 +693,7 @@ namespace cfs
                 elog("rollback [Name]\n");
             }
         }
-        else if (vec.front() =="delsnapshot") {
-            if (vec.size() == 2) {
-                if (const int result = fs_.do_cleanup(vec[1]); result != 0) {
-                    elog("cleanup: ", strerror(result), "\n");
-                }
-            } else {
-                elog("cleanup [Name]\n");
-            }
-        }
+
 
 
         ////////////////////////////////////////////////////////

@@ -106,7 +106,6 @@ cfs::Volume::Volume(std::unique_ptr<VolumeStorage> storage)
     if (!storage_) {
         throw error::invalid_argument("Volume storage must not be null");
     }
-    global_control_flags.store({});
     if (storage_->size() < sizeof(Superblock)) {
         throw error::cannot_even_read_cfs_header_in_that_small_tiny_file();
     }

@@ -27,7 +27,7 @@ cfs::InodeData::PageLock::~PageLock()
     if (!!std::memcpy(before_.data(), lock_.data(), lock_.size()))
     {
         parent_->block_attribute_->set<BlockChecksumField>(index_,
-            utils::arithmetic::hash5(reinterpret_cast<const uint8_t *>(lock_.data()), lock_.size())
+            utils::arithmetic::hash22(reinterpret_cast<const uint8_t *>(lock_.data()), lock_.size())
         );
     }
 }
@@ -44,10 +44,6 @@ cfs::InodeData::PageLock cfs::InodeData::lock_page(const uint64_t index, const b
 
 uint64_t cfs::InodeData::copy_on_write(const uint64_t index, const bool linker)
 {
-    if (parent_fs_governor_->global_control_flags.load().no_pointer_and_storage_cow) {
-        return index;
-    }
-
     cfs_assert_simple(index != block_index_); // can't CoW on my own. this should be done by dentry
     bool success = false;
     const auto new_block = block_manager_->allocate();
@@ -243,8 +239,6 @@ void cfs::InodeData::commit_from_linearized_block(AllocationMap descriptor)
                     if (block_attribute_->get<BlockStatusField>(parent_blk) == BlockStatus::Available) {
                         block_attribute_->move<BlockTypeField, BlockTypeCowField>(parent_blk);
                         block_attribute_->set<BlockTypeField>(parent_blk, BlockType::CowRedundancy); // mark the old one as freeable CoW redundancy
-                    } else {
-                        block_attribute_->dec<RefCountField>(parent_blk);
                     }
                 }
             }
@@ -324,7 +318,7 @@ cfs::InodeData::~InodeData()
     std::lock_guard<std::mutex> lock(mutex_);
     if (!!std::memcpy(before_.data(), inode_effective_lock_.data(), inode_effective_lock_.size())) {
         block_attribute_->set<BlockChecksumField>(block_index_,
-            utils::arithmetic::hash5(reinterpret_cast<const uint8_t *>(inode_effective_lock_.data()), inode_effective_lock_.size())
+            utils::arithmetic::hash22(reinterpret_cast<const uint8_t *>(inode_effective_lock_.data()), inode_effective_lock_.size())
         );
     }
 }
@@ -426,8 +420,6 @@ uint64_t cfs::InodeData::write_unblocked(const char *data, const uint64_t size, 
             if (block_attribute_->get<BlockStatusField>(index) == BlockStatus::Available) {
                 block_attribute_->move<BlockTypeField, BlockTypeCowField>(index);
                 block_attribute_->set<BlockTypeField>(index, BlockType::CowRedundancy); // mark the old one as freeable CoW redundancy
-            } else {
-                block_attribute_->dec<RefCountField>(index);
             }
         }
     };
@@ -538,6 +530,19 @@ void cfs::InodeData::set_mtime(const timespec st_mtim)
     std::lock_guard<std::mutex> lock(mutex_);
     this->metadata->st_mtim = st_mtim;
     mark_inode_dirty();
+}
+
+std::vector<uint64_t> cfs::InodeData::referenced_blocks()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto [level1, level2, level3] = linearize_all_blocks();
+    std::vector<uint64_t> blocks;
+    blocks.reserve(1 + level1.size() + level2.size() + level3.size());
+    blocks.push_back(block_index_);
+    blocks.insert(blocks.end(), level1.begin(), level1.end());
+    blocks.insert(blocks.end(), level2.begin(), level2.end());
+    blocks.insert(blocks.end(), level3.begin(), level3.end());
+    return blocks;
 }
 
 cfs::stat cfs::InodeData::get_stat()
