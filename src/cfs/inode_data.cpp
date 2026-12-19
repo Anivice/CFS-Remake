@@ -65,7 +65,9 @@ uint64_t cfs::InodeData::copy_on_write(const uint64_t index, const bool linker)
     const auto old_ = lock_page(index, linker);
     std::memcpy(new_->mutable_data(), old_->data(), block_size_);
 
-    block_attribute_->set<BlockTypeField>(index, BlockType::CowRedundancy);
+    if (block_attribute_->get<BlockStatusField>(index) == BlockStatus::Available) {
+        block_attribute_->set<BlockTypeField>(index, BlockType::CowRedundancy);
+    }
     return new_block;
 }
 

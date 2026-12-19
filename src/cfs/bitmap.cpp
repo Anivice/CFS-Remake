@@ -7,8 +7,8 @@ namespace cfs
 
 void cfs::Bitmap::init(const uint64_t required_blocks)
 {
-    *const_cast<uint64_t *>(&bytes_required_) = utils::arithmetic::count_cell_with_cell_size(8, required_blocks);
-    *const_cast<uint64_t *>(&particles_) = required_blocks;
+    bytes_required_ = utils::arithmetic::count_cell_with_cell_size(8, required_blocks);
+    particles_ = required_blocks;
     cfs_assert_simple(init_data_array(bytes_required_));
 }
 

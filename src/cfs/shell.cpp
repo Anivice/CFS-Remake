@@ -13,6 +13,9 @@
 #include "version.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <ranges>
@@ -23,8 +26,8 @@
 #include <unistd.h>
 std::string print_attribute(const uint32_t val)
 {
-    const auto * attr_ = reinterpret_cast<const cfs::BlockAttribute *>(&val);
-    const auto & attr = *attr_;
+    cfs::BlockAttribute attr{};
+    std::memcpy(&attr, &val, sizeof(attr));
     std::stringstream ss;
     ss << "     Status:             ";
     switch (attr.block_status) {
@@ -147,10 +150,24 @@ namespace cfs
     void Shell::debug_cat_attribute(const std::vector<std::string> &vec)
     {
         const auto & loc = vec[3];
-        const auto pos = std::strtol(loc.c_str(), nullptr, 10);
-        const auto attr = fs_.block_attribute_.get(pos);
-        if (!fs_.mirrored_bitmap_.get_bit(pos)) wlog("Not allocated!\n");
-        std::cout << print_attribute(*(uint32_t*)&attr) << std::endl;
+        char * end = nullptr;
+        errno = 0;
+        const auto pos = std::strtoll(loc.c_str(), &end, 10);
+        if (end == loc.c_str() || *end != '\0' || errno == ERANGE || pos < 0) {
+            elog("invalid attribute index: ", loc, "\n");
+            return;
+        }
+        const uint64_t map_len = fs_.cfs_basic_filesystem_->static_info_.data_table_end
+            - fs_.cfs_basic_filesystem_->static_info_.data_table_start;
+        if (static_cast<uint64_t>(pos) >= map_len) {
+            elog("attribute index out of range\n");
+            return;
+        }
+        const auto attr = fs_.block_attribute_.get(static_cast<uint64_t>(pos));
+        if (!fs_.mirrored_bitmap_.get_bit(static_cast<uint64_t>(pos))) wlog("Not allocated!\n");
+        uint32_t raw = 0;
+        std::memcpy(&raw, &attr, sizeof(raw));
+        std::cout << print_attribute(raw) << std::endl;
     }
 
     void Shell::debug_cat_head()
@@ -313,10 +330,14 @@ namespace cfs
                 {
                     std::vector<char> data;
                     data.resize(1024 * 1024 * 16);
-                    uint64_t offset = 0;
-                    while (const auto rSize = fs_.do_read(cfs_path, data.data(), data.size(),
-                        static_cast<int>(offset)))
-                    {
+                    off_t offset = 0;
+                    for (;;) {
+                        const int rSize = fs_.do_read(cfs_path, data.data(), data.size(), offset);
+                        if (rSize < 0) {
+                            elog("read: ", strerror(-rSize), "\n");
+                            break;
+                        }
+                        if (rSize == 0) break;
                         file.write(data.data(), rSize);
                         offset += rSize;
                     }
@@ -346,7 +367,13 @@ namespace cfs
                     std::vector<char> data;
                     data.resize(1024 * 1024 * 16);
                     off_t offset = 0;
-                    if (const int alloc_result = fs_.do_fallocate(cfs_path_dest, S_IFREG | 0755, 0, status.st_size);
+                    if (const int create_result = fs_.do_create(cfs_path_dest, 0755);
+                        create_result != 0 && create_result != -EEXIST)
+                    {
+                        elog("create: ", strerror(-create_result), "\n");
+                        return;
+                    }
+                    if (const int alloc_result = fs_.do_fallocate(cfs_path_dest, 0, 0, status.st_size);
                         alloc_result != 0)
                     {
                         elog("fallocate: ", strerror(-alloc_result), "\n");
@@ -440,12 +467,14 @@ namespace cfs
     void Shell::free()
     {
         const auto statvfs = fs_.do_fstat();
+        const double free_bytes = static_cast<double>(statvfs.f_bfree) * static_cast<double>(statvfs.f_bsize);
+        const double total_bytes = static_cast<double>(statvfs.f_blocks) * static_cast<double>(statvfs.f_bsize);
+        const double ratio = total_bytes > 0.0 ? free_bytes / total_bytes * 100.0 : 0.0;
         std::cout   << "CFS: "
-                    << utils::value_to_size(statvfs.f_bfree * statvfs.f_bsize) << " / "
-                    << utils::value_to_size(statvfs.f_blocks * statvfs.f_bsize) << " "
+                    << utils::value_to_size(static_cast<unsigned long long>(free_bytes)) << " / "
+                    << utils::value_to_size(static_cast<unsigned long long>(total_bytes)) << " "
                     << std::dec << std::fixed << std::setprecision(2)
-                    << static_cast<double>(statvfs.f_bfree * statvfs.f_bsize) / static_cast<double>(statvfs.f_blocks * statvfs.f_bsize) * 100
-                    << "%" << std::endl;
+                    << ratio << "%" << std::endl;
     }
 
     void Shell::cd(const std::vector<std::string> & vec)

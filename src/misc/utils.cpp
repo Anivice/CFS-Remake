@@ -97,6 +97,9 @@ std::vector<uint8_t> decompress_lz4(const std::vector<uint8_t>& data)
 
     std::vector<uint8_t> out;
 
+    // Untrusted frame headers must not be allowed to force a huge allocation.
+    constexpr size_t kMaxDecompressed = 1ULL << 30; // 1 GiB sanity cap
+
     size_t srcPos = 0;
     {
         LZ4F_frameInfo_t fi{};
@@ -105,7 +108,9 @@ std::vector<uint8_t> decompress_lz4(const std::vector<uint8_t>& data)
         throw_if_lz4f_error(hint, "LZ4F_getFrameInfo");
         srcPos += srcSize;
 
-        if (fi.contentSize != 0 && fi.contentSize <= static_cast<unsigned long long>(out.max_size())) {
+        if (fi.contentSize != 0
+            && fi.contentSize <= static_cast<unsigned long long>(kMaxDecompressed)
+            && fi.contentSize <= static_cast<unsigned long long>(out.max_size())) {
             out.reserve(static_cast<size_t>(fi.contentSize));
         }
     }
@@ -129,6 +134,10 @@ std::vector<uint8_t> decompress_lz4(const std::vector<uint8_t>& data)
 
         srcPos += srcSize;
         out.insert(out.end(), dst.data(), dst.data() + dstSize);
+        if (out.size() > kMaxDecompressed) {
+            LZ4F_freeDecompressionContext(dctx);
+            throw std::runtime_error("LZ4F_decompress: output exceeds sanity limit");
+        }
 
         if (ret == 0) { // frame fully decoded
             break;
@@ -203,8 +212,15 @@ std::pair < const int, const int > cfs::utils::get_screen_row_col() noexcept
     try
     {
         if (!col_size_from_env.empty() && !row_size_from_env.empty()) {
-            col_env = std::strtol(col_size_from_env.c_str(), nullptr, 10);
-            row_env = std::strtol(row_size_from_env.c_str(), nullptr, 10);
+            char * end_col = nullptr;
+            char * end_row = nullptr;
+            const long c = std::strtol(col_size_from_env.c_str(), &end_col, 10);
+            const long r = std::strtol(row_size_from_env.c_str(), &end_row, 10);
+            if (end_col != col_size_from_env.c_str() && *end_col == '\0' && c > 0 && c <= 10000
+                && end_row != row_size_from_env.c_str() && *end_row == '\0' && r > 0 && r <= 10000) {
+                col_env = c;
+                row_env = r;
+            }
         }
     } catch (...) {
         col_env = -1;

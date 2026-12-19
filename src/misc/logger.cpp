@@ -32,8 +32,14 @@ cfs::log::Logger::Logger() noexcept
 #endif
 
     const auto env_log_level = utils::getenv("LOG_LEVEL");
-    filter_level = std::strtol(env_log_level.c_str(), nullptr, 10);
-    if (filter_level > 3) filter_level = 3;
+    if (!env_log_level.empty()) {
+        char * end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(env_log_level.c_str(), &end, 10);
+        if (end != env_log_level.c_str() && *end == '\0' && errno != ERANGE && parsed >= 0 && parsed <= 3) {
+            filter_level = static_cast<unsigned int>(parsed);
+        }
+    }
 
     endl_found_in_last_log = true;
 }

@@ -85,11 +85,12 @@ int main(int argc, char** argv)
                 r_args = utils::splitString(parsed.at("flags"), ' ');
             }
 
-            r_argv = std::make_unique<char*[]>(r_args.size() + 1);
+            r_argv = std::make_unique<char*[]>(r_args.size() + 2);
             r_argv[0] = argv[0]; // redirect
             for (int i = 0; i < static_cast<int>(r_args.size()); ++i) {
                 r_argv[i + 1] = const_cast<char *>(r_args[i].c_str());
             }
+            r_argv[r_args.size() + 1] = nullptr;
 
             const int d_argc = static_cast<int>(r_args.size()) + 1;
             char ** d_argv = r_argv.get();

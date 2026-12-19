@@ -22,6 +22,7 @@
 #include <cstring>
 #include <sstream>
 #include <sys/wait.h>
+#include <poll.h>
 #include "execute.h"
 
 using namespace cfs::utils;
@@ -38,7 +39,7 @@ using namespace cfs::utils;
 #define PARENT_READ_PIPE    1
 #define PARENT_ERR_PIPE     2
 
-int pipes[NUM_PIPES][2];
+
 
 /* Always in a pipe[], pipe[0] is for read and
    pipe[1] is for write */
@@ -61,6 +62,7 @@ cmd_status cfs::utils::exec_command_(const std::string &cmd,
     const std::vector<std::string> &args, const std::string &input) noexcept
 {
     cmd_status status = {"", "", 1}; // Default to failure
+    int pipes[NUM_PIPES][2];
 
     // Initialize all required pipes
     for (auto & i : pipes)
@@ -164,7 +166,7 @@ cmd_status cfs::utils::exec_command_(const std::string &cmd,
                 else {
                     status.fd_stderr += get_errno_message("write() to child stdin failed: ");
                     status.exit_status = 1;
-                    return status;
+                    break;
                 }
             }
 
@@ -172,59 +174,37 @@ cmd_status cfs::utils::exec_command_(const std::string &cmd,
         }
 
         // Optionally close the write end if no more input is sent
-        if (close(PARENT_WRITE_FD) == -1)
-        {
-            status.fd_stderr += get_errno_message("close() PARENT_WRITE_FD failed: ");
-            status.exit_status = 1;
-            return status;
-        }
+        close(PARENT_WRITE_FD);
 
-        // Function to read all data from a file descriptor
-        auto read_all = [&](int fd, std::string &output) -> bool
-        {
-            char buffer[4096];
-            ssize_t count;
-            while ((count = read(fd, buffer, sizeof(buffer))) > 0) {
-                output.append(buffer, count);
+        // Read stdout and stderr concurrently so a child that fills one
+        // pipe does not deadlock the parent reading the other to EOF first.
+        bool out_eof = false;
+        bool err_eof = false;
+        char buffer[4096];
+        while (!out_eof || !err_eof) {
+            pollfd fds[2] = {};
+            fds[0].fd = out_eof ? -1 : PARENT_READ_FD;
+            fds[1].fd = err_eof ? -1 : PARENT_ERR_FD;
+            fds[0].events = fds[1].events = POLLIN;
+            const int rc = poll(fds, 2, -1);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                break;
             }
-
-            if (count == -1) {
-                output += get_errno_message("read() failed: ");
-                return false;
+            if (!out_eof && (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                const ssize_t count = read(PARENT_READ_FD, buffer, sizeof(buffer));
+                if (count > 0) status.fd_stdout.append(buffer, count);
+                else if (count == 0 || errno != EINTR) out_eof = true;
             }
-            return true;
-        };
-
-        // Read from child's stdout
-        if (!read_all(PARENT_READ_FD, status.fd_stdout))
-        {
-            status.fd_stderr += get_errno_message("read_all() failed: ");
-            status.exit_status = 1;
-            return status;
+            if (!err_eof && (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                const ssize_t count = read(PARENT_ERR_FD, buffer, sizeof(buffer));
+                if (count > 0) status.fd_stderr.append(buffer, count);
+                else if (count == 0 || errno != EINTR) err_eof = true;
+            }
         }
 
-        // Read from child's stderr
-        if (!read_all(PARENT_ERR_FD, status.fd_stderr))
-        {
-            status.fd_stderr += get_errno_message("read_all() failed: ");
-            status.exit_status = 1;
-            return status;
-        }
-
-        // Close the read ends
-        if (close(PARENT_READ_FD) == -1)
-        {
-            status.fd_stderr += get_errno_message("close() PARENT_READ_FD failed: ");
-            status.exit_status = 1;
-            return status;
-        }
-
-        if (close(PARENT_ERR_FD) == -1)
-        {
-            status.fd_stderr += get_errno_message("close() PARENT_ERR_FD failed: ");
-            status.exit_status = 1;
-            return status;
-        }
+        close(PARENT_READ_FD);
+        close(PARENT_ERR_FD);
 
         // Wait for child process to finish
         int wstatus;

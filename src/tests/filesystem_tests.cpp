@@ -174,7 +174,8 @@ CFS_TEST(filesystem_fallocate_symlink_and_statfs)
     FileSystem fs(std::make_unique<cfs::MmapVolume>(disk.path()));
 
     CFS_CHECK_EQ(fs.do_access("/missing", F_OK), -ENOENT);
-    CFS_CHECK_EQ(fs.do_fallocate("/sparse", 0644, 0, 4096), 0);
+    CFS_CHECK_EQ(fs.do_create("/sparse", 0644), 0);
+    CFS_CHECK_EQ(fs.do_fallocate("/sparse", 0, 0, 4096), 0);
     cfs::stat metadata{};
     CFS_CHECK_EQ(fs.do_getattr("/sparse", &metadata), 0);
     CFS_CHECK(S_ISREG(metadata.st_mode));

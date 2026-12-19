@@ -155,28 +155,32 @@ cfs::Volume::Volume(std::unique_ptr<VolumeStorage> storage)
 
     // Find any complete valid record to learn block geometry.  The final
     // winner is chosen from the eight expected copies by generation below.
-    const Superblock * first_valid = nullptr;
+    Superblock first_valid{};
     bool saw_magic = false;
+    bool found = false;
     for (uint64_t offset = 0; offset + sizeof(Superblock) <= storage_size; offset += 512) {
-        const auto * candidate = reinterpret_cast<const Superblock *>(storage_->data() + offset);
-        if (candidate->magic == cfs_magic_number) saw_magic = true;
-        if (is_valid_copy(*candidate)) {
+        Superblock candidate{};
+        std::memcpy(&candidate, storage_->data() + offset, sizeof(candidate));
+        if (candidate.magic == cfs_magic_number) saw_magic = true;
+        if (is_valid_copy(candidate)) {
             first_valid = candidate;
+            found = true;
             break;
         }
     }
 
-    if (first_valid == nullptr) {
+    if (!found) {
         if (saw_magic) throw error::filesystem_head_corrupt_and_unable_to_recover();
         throw error::not_even_a_cfs_filesystem();
     }
 
-    *const_cast<Superblock::StaticInfo *>(&static_info_) = first_valid->static_info;
-    if (static_info_.blocks * static_info_.block_size > storage_size) {
+    static_info_ = first_valid.static_info;
+    // The declared block range must fit the mapped image without overflow.
+    if (static_info_.blocks > storage_size / static_info_.block_size) {
         throw error::filesystem_head_corrupt_and_unable_to_recover();
     }
     // One extra bit after the real block range is the stable root gate.
-    *const_cast<uint64_t *>(&bitlocker_.blocks_) = static_info_.blocks + 1;
+    bitlocker_.blocks_ = static_info_.blocks + 1;
     bitlocker_.init();
 
     struct SelectedHeader {

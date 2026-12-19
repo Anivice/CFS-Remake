@@ -128,7 +128,8 @@ cfs::Superblock make_head(const uint64_t file_size, const uint64_t block_size, c
 
     head.static_info.block_size        = block_size;
     head.static_info.blocks            = file_size / block_size;
-    std::strncpy(head.static_info.label, label.c_str(), sizeof(head.static_info.label));
+    std::strncpy(head.static_info.label, label.c_str(), sizeof(head.static_info.label) - 1);
+    head.static_info.label[sizeof(head.static_info.label) - 1] = '\0';
     if (head.static_info.blocks <= cfs_header_copies) {
         throw error::invalid_argument("Not enough space");
     }
@@ -231,6 +232,7 @@ cfs::FormatReport cfs::make_cfs(const std::string &path_to_block_file, const uin
     zero_out(0, head.static_info.data_bitmap_backup_end);
     zero_out(head.static_info.journal_start, head.static_info.journal_start + cfs_journal_header_blocks);
     zero_out(head.static_info.journal_end - 1, head.static_info.journal_end);
+    zero_out(head.static_info.data_bitmap_backup_end, head.static_info.journal_end);
     zero_out(head.static_info.blocks - cfs_header_copies_per_side, head.static_info.blocks);
     ilog("Discarding finished\n");
 
@@ -261,6 +263,8 @@ cfs::FormatReport cfs::make_cfs(const std::string &path_to_block_file, const uin
     // explicitly persist the ranges it changed. Runtime writes go through
     // Volume's dirty tracking instead.
     file.sync(0, head.static_info.data_bitmap_backup_end * head.static_info.block_size);
+    file.sync(head.static_info.data_bitmap_backup_end * head.static_info.block_size,
+              (head.static_info.journal_end - head.static_info.data_bitmap_backup_end) * head.static_info.block_size);
     file.sync(head.static_info.journal_start * head.static_info.block_size,
               cfs_journal_header_blocks * head.static_info.block_size);
     file.sync((head.static_info.journal_end - 1) * head.static_info.block_size,

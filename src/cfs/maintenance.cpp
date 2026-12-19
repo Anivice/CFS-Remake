@@ -15,11 +15,13 @@ namespace cfs
     {
         inline void set_bit(std::vector<std::uint8_t> & bits, const std::uint64_t index)
         {
+            if ((index >> 3) >= bits.size()) return;
             bits[index >> 3] |= static_cast<std::uint8_t>(1u << (index & 7u));
         }
 
         inline bool get_bit(const std::vector<std::uint8_t> & bits, const std::uint64_t index)
         {
+            if ((index >> 3) >= bits.size()) return false;
             return (bits[index >> 3] >> (index & 7u)) & 1u;
         }
     }
@@ -57,10 +59,10 @@ namespace cfs
         const auto entries = root->ls();
         for (const auto & [name, pointer] : entries) {
             (void)name;
-            if (fs_.block_attribute_.get<BlockStatusField>(pointer) != BlockStatus::SnapshotEntryPoint) {
+            if (pointer >= map_size) {
                 continue;
             }
-            if (pointer >= map_size) {
+            if (fs_.block_attribute_.get<BlockStatusField>(pointer) != BlockStatus::SnapshotEntryPoint) {
                 continue;
             }
 

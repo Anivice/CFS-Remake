@@ -168,11 +168,12 @@ namespace cfs
         // replay). The old generation is never left as a plausible record.
         // Repair a damaged peer first. A torn write must never destroy
         // the only surviving marker before its replacement is durable.
+        const uint64_t peer_slot = cfs_journal_header_blocks - 1;
         JournalSuperblock second{};
-        std::memcpy(&second, volume.block_address(volume.static_info_.journal_start + 1), sizeof(second));
-        const uint64_t first_slot = journal_header_is_valid(second) ? 0 : 1;
+        std::memcpy(&second, volume.block_address(volume.static_info_.journal_start + peer_slot), sizeof(second));
+        const uint64_t first_slot = journal_header_is_valid(second) ? 0 : peer_slot;
         write_header(volume, first_slot, clean);
-        write_header(volume, 1 - first_slot, clean);
+        write_header(volume, first_slot == 0 ? peer_slot : 0, clean);
     }
 
     Journal::Journal(Volume * parent_fs_governor)
@@ -188,6 +189,9 @@ namespace cfs
         if (current.header.state == JournalCommitted) {
             replay_pending(*parent_);
             current = inspect_headers(*parent_);
+            if (!current.valid || current.conflict) {
+                throw error::journal_corrupt_and_unable_to_recover("journal state cannot be established after replay");
+            }
         } else if (!current.normalized) {
             // Normalize a torn companion copy or an uncommitted Prepared
             // record before accepting new writes.
@@ -266,7 +270,6 @@ namespace cfs
         const uint64_t journal_blocks = info.journal_end - info.journal_start;
         const auto record = validate_committed_record(
             current.header, block_size, journal_blocks, info.blocks);
-        const uint64_t payload_offset = (info.journal_start + cfs_journal_header_blocks) * block_size;
         char * payload = volume.block_address(info.journal_start + cfs_journal_header_blocks);
         if (utils::arithmetic::hash64(reinterpret_cast<const uint8_t *>(payload), record.header.payload_bytes)
             != record.header.payload_checksum) {
@@ -298,7 +301,6 @@ namespace cfs
         }
         volume.storage_->barrier();
         write_clean_pair(volume, record.header.sequence);
-        (void)payload_offset;
     }
 
     uint64_t Journal::commit()
@@ -320,6 +322,9 @@ namespace cfs
             throw error::journal_capacity_exceeded("journal too small");
         }
         const uint64_t payload_capacity = (journal_blocks - cfs_journal_header_blocks) * block_size;
+        if (dirty.size() > UINT64_MAX / entry_bytes) {
+            throw error::journal_capacity_exceeded("transaction too large");
+        }
         const uint64_t payload_bytes = dirty.size() * entry_bytes;
         if (payload_bytes > payload_capacity) {
             throw error::journal_capacity_exceeded(

@@ -123,7 +123,7 @@ namespace cfs
             }
 
             ~BlockReallocationGuard() {
-                if (control_ && block_index_ != 0) { dealloc_(block_index_); }
+                if (control_ && block_index_ != UINT64_MAX) { dealloc_(block_index_); }
             }
         };
 

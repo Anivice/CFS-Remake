@@ -216,7 +216,7 @@ namespace cfs::command
             if (!node.help_text_.empty())
             {
                 std::ostringstream oss;
-                oss << std::string(depth * 2, ' ') << node.name_;
+                oss << std::string(depth > 0 ? depth * 2 : 0, ' ') << node.name_;
                 const auto str = oss.str();
                 command_help_text.emplace_back(str, node.help_text_);
                 if (max_command_length < str.length()) {

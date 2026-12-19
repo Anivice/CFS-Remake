@@ -2,6 +2,7 @@
 #define CFS_FORMAT_H
 
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -189,6 +190,9 @@ namespace cfs
 
         void convert(char * data, const uint64_t block_size)
         {
+            if (block_size <= sizeof(stat)) {
+                throw std::invalid_argument("block size too small for inode layout");
+            }
             level1_capacity = (block_size - sizeof(stat)) / sizeof(uint64_t);
             metadata = reinterpret_cast<stat *>(data);
             level1_indexes = reinterpret_cast<uint64_t *>(data + sizeof(stat));

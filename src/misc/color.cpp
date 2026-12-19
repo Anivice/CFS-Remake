@@ -22,7 +22,8 @@ bool cfs::color::is_no_color() noexcept
     }
 
     auto color_env = cfs::utils::getenv("COLOR");
-    std::ranges::transform(color_env, color_env.begin(), ::tolower);
+    std::ranges::transform(color_env, color_env.begin(),
+        [](const char c) { return static_cast<char>(::tolower(static_cast<unsigned char>(c))); });
     if (color_env == "always")
     {
         is_no_color_cache = 0;

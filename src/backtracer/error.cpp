@@ -48,7 +48,8 @@ std::atomic_bool g_trim_symbol = true;
 bool trim_symbol_yes()
 {
     auto trim = cfs::utils::getenv("SYMTRIM");
-    std::ranges::transform(trim, trim.begin(), ::tolower);
+    std::ranges::transform(trim, trim.begin(),
+        [](const char c) { return static_cast<char>(::tolower(static_cast<unsigned char>(c))); });
     return trim.empty() ? g_trim_symbol.load() : (trim == "true" || trim == "yes" || trim == "y");
 }
 

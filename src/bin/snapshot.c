@@ -14,7 +14,7 @@ struct snapshot_ioctl_msg {
 #define CFS_PUSH_SNAPSHOT _IOW('M', 0x42, struct snapshot_ioctl_msg)
 #define min(a, b) (((a) < (b)) ? (a) : (b))
 
-const char * actions[] = { "create", "rollback", "delete" };
+const char * actions[] = { "create", "rollbackto", "delete" };
 
 int main(int argc, char **argv)
 {
@@ -34,8 +34,9 @@ int main(int argc, char **argv)
 
     uint64_t action_determined = UINT64_MAX;
     for (uint64_t i = 0; i < sizeof(actions) / sizeof(actions[0]); i++) {
-        if (!strncmp(actions[i], action, min(sizeof(action), strlen(actions[i])))) {
+        if (strcmp(actions[i], action) == 0) {
             action_determined = i;
+            break;
         }
     }
 
@@ -51,6 +52,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "Snapshot name cannot contain '/'!\n");
             return EXIT_FAILURE;
         }
+    }
+    if (strlen(snapshot_name) > CFS_MAX_FILENAME_LENGTH - 2) {
+        fprintf(stderr, "Snapshot name too long (max %d characters)\n", CFS_MAX_FILENAME_LENGTH - 2);
+        return EXIT_FAILURE;
     }
     strncpy(irq.snapshot_name, snapshot_name, CFS_MAX_FILENAME_LENGTH - 2);
     irq.action = action_determined;

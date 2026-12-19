@@ -399,14 +399,29 @@ namespace cfs
                 return 0;
             }
 
-            // permission check:
-            mode <<= 6;
-            mode &= 0x01C0;
-            auto st_mode = child->get_stat().st_mode;
-            if (check_entry(parent, child)) { // not normal block
-                st_mode &= 0500; // strip write permission
+            // permission check against the caller's effective uid/gid:
+            const auto st = child->get_stat();
+            mode_t want = 0;
+            if (mode & R_OK) want |= 4;
+            if (mode & W_OK) want |= 2;
+            if (mode & X_OK) want |= 1;
+            const uid_t uid = geteuid();
+            const gid_t gid = getegid();
+            mode_t granted;
+            if (uid == 0) {
+                if ((want & 1) != 0 && (st.st_mode & 0111) == 0) return -EACCES;
+                granted = want;
+            } else if (uid == st.st_uid) {
+                granted = (st.st_mode >> 6) & 7;
+            } else if (gid == st.st_gid) {
+                granted = (st.st_mode >> 3) & 7;
+            } else {
+                granted = st.st_mode & 7;
             }
-            return -!(mode & st_mode);
+            if (check_entry(parent, child)) { // read-only entry: strip write permission
+                granted &= ~mode_t(2);
+            }
+            return (want & ~granted) != 0 ? -EACCES : 0;
         }
         GENERAL_CATCH()
     }
@@ -650,6 +665,9 @@ namespace cfs
             if ((target_parent_stat.st_mode & S_IFMT) == S_IFDIR)
             {
                 auto dentry = make_child_inode<Directory>(target_parent_stat.st_ino, target_parent_parents.back().get()); // parent
+                if (const auto list = dentry.ls(); list.find(target_) != list.end()) {
+                    return -EEXIST;
+                }
                 dentry.set_mtime(utils::get_timespec());
                 dentry.set_atime(utils::get_timespec());
                 dentry.set_ctime(utils::get_timespec());
@@ -814,6 +832,7 @@ namespace cfs
         if (cfs_basic_filesystem_->is_unavailable()) return -EIO;
         if (const int reclaim_status = reclaim_before_operation(); reclaim_status != 0) return reclaim_status;
         auto transaction = cfs_basic_filesystem_->begin_transaction();
+        (void)mode; // FUSE passes FALLOC_FL_* here; CFS implements plain allocation only.
         if (offset < 0 || length < 0) return -EINVAL;
         if (length > std::numeric_limits<off_t>::max() - offset) return -EFBIG;
         GENERAL_TRY() {
@@ -838,22 +857,18 @@ namespace cfs
                 const auto list = dentry.ls();
                 const auto ptr = list.find(target);
                 if (ptr == list.end()) {
-                    auto inode = dentry.make_inode<Inode>(target);
-                    inode.chmod(mode | S_IFREG);
-                    inode.resize(offset + length);
-
-                    inode.set_mtime(utils::get_timespec());
-                    inode.set_atime(utils::get_timespec());
-                    inode.set_ctime(utils::get_timespec());
-                } else {
-                    auto inode = make_child_inode<Inode>(ptr->second, &dentry); // target exists so we write
-                    inode.chmod(mode | S_IFREG);
-                    inode.resize(offset + length);
-
-                    inode.set_mtime(utils::get_timespec());
-                    inode.set_atime(utils::get_timespec());
-                    inode.set_ctime(utils::get_timespec());
+                    return -ENOENT; // fallocate must never create a missing file
                 }
+                if (is_snapshot_root(ptr->second)) return -EROFS;
+                auto inode = make_child_inode<Inode>(ptr->second, &dentry);
+                const auto target_mode = inode.get_stat().st_mode;
+                if ((target_mode & S_IFMT) == S_IFDIR) return -EISDIR;
+                if ((target_mode & S_IFMT) != S_IFREG) return -EINVAL;
+                inode.resize(offset + length);
+
+                inode.set_mtime(utils::get_timespec());
+                inode.set_atime(utils::get_timespec());
+                inode.set_ctime(utils::get_timespec());
                 commit_operation(transaction);
                 return 0;
             }
@@ -873,8 +888,9 @@ namespace cfs
             const auto [child, parents]
                 = deference_inode_from_path(vpath);
             if ((child->get_stat().st_mode & S_IFMT) == S_IFLNK) {
+                if (size == 0) return 0;
                 const auto len = child->read(buffer, size, 0);
-                buffer[std::min(len, size)] = '\0';
+                buffer[std::min<uint64_t>(len, size - 1)] = '\0';
                 return 0;
             }
 
@@ -909,13 +925,16 @@ namespace cfs
             if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
             {
                 auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                if (const auto list = dentry.ls(); list.find(target) != list.end()) {
+                    return -EEXIST;
+                }
                 dentry.set_mtime(utils::get_timespec());
                 dentry.set_atime(utils::get_timespec());
                 dentry.set_ctime(utils::get_timespec());
 
                 auto inode = dentry.make_inode<Inode>(target);
                 inode.chmod(mode);
-                inode.chdev(device);
+                inode.chrdev(device);
                 inode.set_mtime(utils::get_timespec());
                 inode.set_atime(utils::get_timespec());
                 inode.set_ctime(utils::get_timespec());

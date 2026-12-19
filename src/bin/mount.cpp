@@ -2,6 +2,7 @@
 #include "logger.h"
 
 #ifdef CFS_COMPILE_FUSE
+# include "memory_volume.h"
 # include "args.h"
 # include "filesystem.h"
 # include "mmap_volume.h"
@@ -19,6 +20,7 @@ utils::OptionSpecList mountMainArgument = {
     { .short_name = 'p', .long_name = "path",       .argument_required = true,  .description = "Path to CFS archive file" },
     { .short_name = 'f', .long_name = "fuse",       .argument_required = true,  .description = "Fuse arguments" },
     { .short_name = 'e', .long_name = "endpoint",   .argument_required = true,  .description = "Mount endpoint" },
+    { .short_name = 'S', .long_name = "size",       .argument_required = true,  .description = "Memory disk size" },
 };
 
 extern "C" struct snapshot_ioctl_msg {
@@ -348,19 +350,23 @@ int mount_main(int argc, char **argv)
         fuse_args.emplace_back("-o");
         fuse_args.emplace_back("fsname=" + parsed.at("path"));
 
-        fuse_argv = std::make_unique<char*[]>(fuse_args.size() + 1);
+        fuse_argv = std::make_unique<char*[]>(fuse_args.size() + 2);
         fuse_argv[0] = argv[0]; // redirect
         for (int i = 0; i < static_cast<int>(fuse_args.size()); ++i) {
             fuse_argv[i + 1] = const_cast<char *>(fuse_args[i].c_str());
         }
+        fuse_argv[fuse_args.size() + 1] = nullptr;
 
-        ilog("Mounting Volume ", parsed.at("path"), " to ", parsed.at("endpoint"), "\n");
+        const auto dest = parsed.at("path");
+        ilog("Mounting Volume ", dest, " to ", parsed.at("endpoint"), "\n");
         ilog("Arguments passed down to fuse from command line are: ", fuse_args, "\n");
 
         const int d_fuse_argc = static_cast<int>(fuse_args.size()) + 1;
         char ** d_fuse_argv = fuse_argv.get();
 
-        cfs_entity_ptr = std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MmapVolume>(parsed.at("path")));
+        cfs_entity_ptr = dest != "-" ? std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MmapVolume>(dest))
+            : std::make_unique<cfs::FileSystem>(std::make_unique<cfs::MemoryVolume>(
+                std::vector<char>(std::strtoull(parsed.at("size").c_str(), nullptr, 10))));
         return fuse_redirect(d_fuse_argc, d_fuse_argv);
     }
     catch (const std::exception & e)

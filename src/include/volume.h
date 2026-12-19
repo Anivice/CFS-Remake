@@ -34,7 +34,7 @@ namespace cfs
     public:
         class BlockLockTable {
         public:
-            const uint64_t blocks_ = 0;
+            uint64_t blocks_ = 0;
 
         private:
             class LockBitmap : public cfs::Bitmap {
@@ -140,7 +140,7 @@ namespace cfs
         /// Commit and checkpoint all dirty blocks.
         void sync();
 
-        const Superblock::StaticInfo static_info_;
+        Superblock::StaticInfo static_info_{};
 
         class HeaderAccessor {
         public:

@@ -1,6 +1,8 @@
 #include "routes.h"
 #include <iostream>
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <memory>
 #include <sstream>
 #include "colors.h"
@@ -53,7 +55,13 @@ int mkfs_main(int argc, char** argv)
             }
 
             if (parsed.contains("block")) {
-                block_size = std::strtoul(parsed["block"].c_str(), nullptr, 10);
+                const auto & text = parsed["block"];
+                char * end = nullptr;
+                errno = 0;
+                block_size = std::strtoul(text.c_str(), &end, 10);
+                if (text.empty() || end == text.c_str() || *end != '\0' || errno == ERANGE || block_size == 0) {
+                    throw cfs::error::invalid_argument("--block must be a positive whole number of bytes");
+                }
             }
             uint64_t journal_blocks = 0;
             if (parsed.contains("journal-blocks")) {

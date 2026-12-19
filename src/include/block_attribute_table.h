@@ -36,7 +36,8 @@ namespace cfs
             std::vector<uint8_t> bytes(map_len * sizeof(uint32_t), 0);
             for (uint64_t i = 0; i < map_len; i++) {
                 uint32_t raw = 0;
-                *reinterpret_cast<BlockAttribute *>(&raw) = get(i);
+                const BlockAttribute attr = get(i);
+                std::memcpy(&raw, &attr, sizeof(raw));
                 std::memcpy(bytes.data() + i * sizeof(uint32_t), &raw, sizeof(raw));
             }
             return bytes;
@@ -140,6 +141,7 @@ namespace cfs
         else if constexpr (std::is_same_v<Type, OomScanCountField>) lock_->allocation_oom_scan_per_refresh_count = value;
         else if constexpr (std::is_same_v<Type, BlockChecksumSealedField>) lock_->checksum_sealed = value != 0;
         else {
+            cfs_assert_simple((value & ~0x3FFFFFu) == 0);
             lock_->block_checksum = value;
             lock_->checksum_sealed = 1;
         }

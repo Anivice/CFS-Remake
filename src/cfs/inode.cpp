@@ -5,11 +5,13 @@ namespace
 {
     inline void mark_reachable_bit(std::vector<uint8_t> & bits, const uint64_t block)
     {
+        if ((block >> 3) >= bits.size()) return;
         bits[block >> 3] |= static_cast<uint8_t>(1u << (block & 7u));
     }
 
     inline bool reachable_bit(const std::vector<uint8_t> & bits, const uint64_t block)
     {
+        if ((block >> 3) >= bits.size()) return false;
         return (bits[block >> 3] >> (block & 7u)) & 1u;
     }
 }
@@ -63,14 +65,13 @@ void cfs::Inode::read_dentry_unblocked()
     dentry_map_.clear();
     dentry_map_reversed_search_map_.clear();
     const auto inode_size = size_unblocked();
-    const int64_t buffer_size = static_cast<int64_t>(inode_size) - static_cast<int64_t>(dentry_start_);
-
-    if (buffer_size == 0) {
+    if (inode_size < dentry_start_ || inode_size > static_cast<uint64_t>(INT64_MAX)) {
+        elog("dentry_start=", dentry_start_, ", but size is ", inode_size, "\n");
         return;
     }
 
-    if (inode_size < dentry_start_) {
-        elog("dentry_start=", dentry_start_, ", but size is ", inode_size, "\n");
+    const int64_t buffer_size = static_cast<int64_t>(inode_size) - static_cast<int64_t>(dentry_start_);
+    if (buffer_size == 0) {
         return;
     }
 
@@ -78,6 +79,10 @@ void cfs::Inode::read_dentry_unblocked()
     const auto rSize = referenced_inode_->read(reinterpret_cast<char *>(buffer_.data()), buffer_.size(), dentry_start_);
     cfs_assert_simple(rSize == buffer_.size());
 
+    if (buffer_.size() < sizeof(cfs_magic_number)) {
+        elog("dentry payload too short\n");
+        return;
+    }
     if (const char * magic = reinterpret_cast<char *>(buffer_.data());
         !!std::memcmp(magic, &cfs_magic_number, sizeof(cfs_magic_number)))
     {

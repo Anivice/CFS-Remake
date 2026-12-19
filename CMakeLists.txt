@@ -190,7 +190,7 @@ add_executable(cfs
 target_include_directories(cfs PRIVATE "${CMAKE_BINARY_DIR}")
 target_link_libraries(cfs PRIVATE cfs::cli cfs::core)
 
-if (BUILD_WITH_FUSE OR CFS_BUILD_WITH_FUSE OR BUILD_WITH_FUSE)
+if (BUILD_WITH_FUSE OR CFS_BUILD_WITH_FUSE)
     message(STATUS "Build with FUSE")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LIBFUSE REQUIRED fuse3)

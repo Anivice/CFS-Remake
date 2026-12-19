@@ -8,7 +8,7 @@ namespace cfs
 cfs::BlockAttributeTable::BlockAttributeTable(Volume *parent_fs_governor,
     Journal *): parent_fs_governor_(parent_fs_governor)
 {
-    *(uint64_t*)&location_lock_.blocks_ =
+    location_lock_.blocks_ =
         parent_fs_governor->static_info_.data_table_end - parent_fs_governor->static_info_.data_table_start;
     location_lock_.init();
     const auto & info = parent_fs_governor->static_info_;

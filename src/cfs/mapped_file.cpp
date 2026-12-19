@@ -7,6 +7,8 @@
 #include "utils.h"
 
 #include <cerrno>
+#include <cstring>
+#include <string>
 
 namespace cfs::io
 {
@@ -35,13 +37,21 @@ namespace cfs::io
         // released automatically when the descriptor closes (including a
         // crashed process).
         if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            const int err = errno;
             ::close(fd);
-            throw error::FileOpenError("CFS image is already owned by another writable opener: ", file);
+            fd = -1;
+            if (err == EWOULDBLOCK || err == EAGAIN) {
+                throw error::FileOpenError("CFS image is already owned by another writable opener: ", file);
+            }
+            throw error::FileOpenError("flock failed for file ", file, ": ", std::strerror(err));
         }
 
         struct stat st = { };
         if (fstat(fd, &st) == -1) {
-            throw error::FileOpenError("fstat failed for file ", file);
+            const int err = errno;
+            ::close(fd);
+            fd = -1;
+            throw error::FileOpenError("fstat failed for file ", file, ": ", std::strerror(err));
         }
 
         // Private, writable staging pages. Nothing reaches the file until
@@ -49,7 +59,10 @@ namespace cfs::io
         data_ = static_cast<char*>(::mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0));
 
         if (data_ == MAP_FAILED) {
-            throw error::FileOpenError("MappedFile failed for file ", file);
+            const int err = errno;
+            ::close(fd);
+            fd = -1;
+            throw error::FileOpenError("MappedFile failed for file ", file, ": ", std::strerror(err));
         }
 
         size_ = st.st_size;
@@ -59,9 +72,10 @@ namespace cfs::io
     {
         if (data_ != MAP_FAILED)
         {
-            cfs_assert_simple(::munmap(data_, size_) == 0);
+            ::munmap(data_, size_);
             ::close(fd);
             data_ = MAP_FAILED;
+            fd = -1;
         }
     }
 
@@ -77,14 +91,21 @@ namespace cfs::io
         while (done < length) {
             const ssize_t written = ::pwrite(fd, source + done, length - done,
                 static_cast<off_t>(offset + done));
-            if (written < 0 && errno == EINTR) continue;
-            cfs_assert_simple(written > 0);
+            if (written < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("pwrite failed: ") + std::strerror(errno));
+            }
+            if (written == 0) {
+                throw std::runtime_error("pwrite wrote zero bytes");
+            }
             done += static_cast<std::uint64_t>(written);
         }
     }
 
     void MappedFile::barrier()
     {
-        cfs_assert_simple(::fsync(fd) == 0);
+        if (::fsync(fd) != 0) {
+            throw std::runtime_error(std::string("fsync failed: ") + std::strerror(errno));
+        }
     }
 }
