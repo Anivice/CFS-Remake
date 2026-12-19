@@ -2,7 +2,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "utils.h"
-#include "generalCFSbaseError.h"
+#include "error.h"
 #include <vector>
 #include <cstring>
 #include <stdexcept>

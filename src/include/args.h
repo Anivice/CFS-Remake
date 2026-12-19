@@ -6,14 +6,14 @@
 #include <string>
 #include <utility>
 #include <vector>
-#include "generalCFSbaseError.h"
+#include "error.h"
 
 make_simple_error_class(no_such_argument)
 make_simple_error_class(argument_parser_exception)
 
 namespace cfs::utils
 {
-    struct PreDefinedArgumentType_Single {
+    struct OptionSpec {
         signed char short_name; // single char, set to -1 to indicate no short name
         std::string long_name;  // full name, set to "" to indicate no long name
         bool argument_required; // require an argument?
@@ -21,14 +21,15 @@ namespace cfs::utils
     };
 
     /// predefined argument
-    class PreDefinedArgumentType {
+    using OptionSpecList = std::vector<OptionSpec>;
+
+    /// A set of option specifications accepted by ArgumentParser.
+    class OptionSpecs {
     private:
-        std::vector < PreDefinedArgumentType_Single > arguments_;
+        std::vector < OptionSpec > arguments_;
 
     public:
-        explicit PreDefinedArgumentType(decltype(arguments_)  arguments) : arguments_(std::move(arguments)) { }
-
-        using PreDefinedArgument = decltype(arguments_);
+        explicit OptionSpecs(OptionSpecList arguments) : arguments_(std::move(arguments)) { }
 
         [[nodiscard]] decltype(arguments_)::const_iterator begin() const { return arguments_.begin(); }
         [[nodiscard]] decltype(arguments_)::const_iterator end() const { return arguments_.end(); }
@@ -39,7 +40,7 @@ namespace cfs::utils
         [[nodiscard]] std::string print_help() const;
     };
 
-    struct args_parsed_t {
+    struct ParsedOption {
         signed char short_name;
         std::string long_name;
         std::string parameter;
@@ -47,13 +48,13 @@ namespace cfs::utils
 
     class ArgumentParser;
 
-    class ParsedArgumentType {
+    class ParsedOptions {
     private:
-        std::vector < args_parsed_t > arguments_;
+        std::vector < ParsedOption > arguments_;
         std::string executable_name_;
 
     public:
-        ParsedArgumentType() = default;
+        ParsedOptions() = default;
         [[nodiscard]] decltype(arguments_)::const_iterator begin() const { return arguments_.begin(); }
         [[nodiscard]] decltype(arguments_)::const_iterator end() const { return arguments_.end(); }
         decltype(arguments_)::iterator begin() { return arguments_.begin(); }
@@ -97,18 +98,18 @@ namespace cfs::utils
     };
 
     class ArgumentParser {
-        ParsedArgumentType parsedArgument_;
+        ParsedOptions parsedArgument_;
 
     public:
         /// parse argument
         /// @param argc argc
         /// @param argv argv
         /// @param PreDefinedArgs Pre-defined arguments
-        ArgumentParser(int argc, char ** argv, const PreDefinedArgumentType & PreDefinedArgs);
+        ArgumentParser(int argc, char ** argv, const OptionSpecs & PreDefinedArgs);
 
         /// get parsed arguments
-        /// @return Parsed argument (ParsedArgumentType)
-        ParsedArgumentType parse() { return parsedArgument_; }
+        /// @return Parsed argument (ParsedOptions)
+        ParsedOptions parse() { return parsedArgument_; }
     };
 }
 

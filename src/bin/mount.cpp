@@ -3,7 +3,7 @@
 
 #ifdef CFS_COMPILE_FUSE
 # include "args.h"
-# include "CowFileSystem.h"
+# include "filesystem.h"
 # include "version.h"
 # define FUSE_USE_VERSION 317
 # include <fuse.h>
@@ -12,7 +12,7 @@
 # include <pthread.h>
 namespace utils = cfs::utils;
 
-utils::PreDefinedArgumentType::PreDefinedArgument mountMainArgument = {
+utils::OptionSpecList mountMainArgument = {
     { .short_name = 'h', .long_name = "help",       .argument_required = false, .description = "Show help" },
     { .short_name = 'v', .long_name = "version",    .argument_required = false, .description = "Show version" },
     { .short_name = 'p', .long_name = "path",       .argument_required = true,  .description = "Path to CFS archive file" },
@@ -36,7 +36,7 @@ inline void set_thread_name(const char * name)
     pthread_setname_np(pthread_self(), name);
 }
 
-std::unique_ptr<cfs::CowFileSystem> cfs_entity_ptr;
+std::unique_ptr<cfs::FileSystem> cfs_entity_ptr;
 
 static int fuse_do_getattr(const char *path, struct stat *stbuf, fuse_file_info *)
 {
@@ -311,7 +311,7 @@ int mount_main(int argc, char **argv)
 
     try
     {
-        const utils::PreDefinedArgumentType PreDefinedArguments(mountMainArgument);
+        const utils::OptionSpecs PreDefinedArguments(mountMainArgument);
         utils::ArgumentParser ArgumentParser(argc, argv, PreDefinedArguments);
         const auto parsed = ArgumentParser.parse();
         if (parsed.contains("help")) {
@@ -356,13 +356,13 @@ int mount_main(int argc, char **argv)
             fuse_argv[i + 1] = const_cast<char *>(fuse_args[i].c_str());
         }
 
-        ilog("Mounting filesystem ", parsed.at("path"), " to ", parsed.at("endpoint"), "\n");
+        ilog("Mounting Volume ", parsed.at("path"), " to ", parsed.at("endpoint"), "\n");
         ilog("Arguments passed down to fuse from command line are: ", fuse_args, "\n");
 
         const int d_fuse_argc = static_cast<int>(fuse_args.size()) + 1;
         char ** d_fuse_argv = fuse_argv.get();
 
-        cfs_entity_ptr = std::make_unique<cfs::CowFileSystem>(parsed.at("path"));
+        cfs_entity_ptr = std::make_unique<cfs::FileSystem>(parsed.at("path"));
         if (parsed.contains("nocow")) cfs_entity_ptr->set_nocow();
         return fuse_redirect(d_fuse_argc, d_fuse_argv);
     }

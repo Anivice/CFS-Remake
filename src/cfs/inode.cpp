@@ -1,7 +1,7 @@
 #include "inode.h"
 #include "lz4frame.h"
 
-void cfs::inode_t::save_dentry_unblocked()
+void cfs::Inode::save_dentry_unblocked()
 {
     if (dentry_map_.empty()) {
         referenced_inode_->resize(dentry_start_);
@@ -26,21 +26,21 @@ void cfs::inode_t::save_dentry_unblocked()
 
     const auto compressed = utils::arithmetic::compress(buffer_);
     if (dentry_start_ != 0) {
-        referenced_inode_->resize(dentry_start_ + compressed.size() + sizeof(cfs_magick_number));
-        referenced_inode_->write(reinterpret_cast<const char *>(&cfs_magick_number), sizeof(cfs_magick_number), dentry_start_);
-        referenced_inode_->write(reinterpret_cast<const char *>(compressed.data()), compressed.size(), dentry_start_ + sizeof(cfs_magick_number));
+        referenced_inode_->resize(dentry_start_ + compressed.size() + sizeof(cfs_magic_number));
+        referenced_inode_->write(reinterpret_cast<const char *>(&cfs_magic_number), sizeof(cfs_magic_number), dentry_start_);
+        referenced_inode_->write(reinterpret_cast<const char *>(compressed.data()), compressed.size(), dentry_start_ + sizeof(cfs_magic_number));
     } else {
         uint64_t offset = 0;
-        referenced_inode_->resize(sizeof(dentry_start_) + compressed.size() + sizeof(cfs_magick_number));
+        referenced_inode_->resize(sizeof(dentry_start_) + compressed.size() + sizeof(cfs_magic_number));
         dentry_start_ = sizeof(dentry_start_); // write dentry_start first
 
         offset += referenced_inode_->write(reinterpret_cast<const char *>(&dentry_start_), sizeof(dentry_start_), 0);
-        offset += referenced_inode_->write(reinterpret_cast<const char *>(&cfs_magick_number), sizeof(cfs_magick_number), offset);
+        offset += referenced_inode_->write(reinterpret_cast<const char *>(&cfs_magic_number), sizeof(cfs_magic_number), offset);
         referenced_inode_->write(reinterpret_cast<const char *>(compressed.data()), compressed.size(), offset);
     }
 }
 
-void cfs::inode_t::read_dentry_unblocked()
+void cfs::Inode::read_dentry_unblocked()
 {
     if (size_unblocked() < sizeof(uint64_t)) {
         return;
@@ -66,13 +66,13 @@ void cfs::inode_t::read_dentry_unblocked()
     cfs_assert_simple(rSize == buffer_.size());
 
     if (const char * magic = reinterpret_cast<char *>(buffer_.data());
-        !!std::memcmp(magic, &cfs_magick_number, sizeof(cfs_magick_number)))
+        !!std::memcmp(magic, &cfs_magic_number, sizeof(cfs_magic_number)))
     {
         elog("Designated signature missing!\n");
         return;
     }
 
-    std::vector dentry_data_(buffer_.begin() + sizeof(cfs_magick_number), buffer_.end());
+    std::vector dentry_data_(buffer_.begin() + sizeof(cfs_magic_number), buffer_.end());
     // decompress data
     const auto decompressed = utils::arithmetic::decompress(dentry_data_);
 
@@ -107,7 +107,7 @@ void cfs::inode_t::read_dentry_unblocked()
     });
 }
 
-std::vector<uint8_t> cfs::inode_t::dump_inode_raw() const
+std::vector<uint8_t> cfs::Inode::dump_inode_raw() const
 {
     std::vector<uint8_t> my_data;
     my_data.resize(static_info_->block_size); // inode metadata size
@@ -115,15 +115,15 @@ std::vector<uint8_t> cfs::inode_t::dump_inode_raw() const
     return my_data;
 }
 
-void cfs::inode_t::copy_on_write() // CoW entry
+void cfs::Inode::copy_on_write() // CoW entry
 {
     if (inode_construct_info_.parent_fs_governor->global_control_flags.load().no_pointer_and_storage_cow) {
         return;
     }
 
     // check if we are a snapshot entry
-    cfs_assert_simple(inode_construct_info_.block_attribute->get<block_status>(current_referenced_inode_)
-        != BLOCK_FROZEN_AND_IS_ENTRY_POINT_OF_SNAPSHOTS_0x01);
+    cfs_assert_simple(inode_construct_info_.block_attribute->get<BlockStatusField>(current_referenced_inode_)
+        != BlockStatus::SnapshotEntryPoint);
 
     const std::vector<uint8_t> my_data = dump_inode_raw();
     if (parent_inode_ != nullptr)
@@ -135,18 +135,18 @@ void cfs::inode_t::copy_on_write() // CoW entry
             const auto old_ = current_referenced_inode_;
             current_referenced_inode_ = new_inode_num_; // get new inode
             referenced_inode_.reset();
-            referenced_inode_ = std::make_unique<cfs_inode_service_t>(new_inode_num_,
+            referenced_inode_ = std::make_unique<InodeData>(new_inode_num_,
                                                                       inode_construct_info_.parent_fs_governor,
                                                                       inode_construct_info_.block_manager,
                                                                       inode_construct_info_.journal,
                                                                       inode_construct_info_.block_attribute); // relocate reference
-            referenced_inode_->cfs_inode_attribute->st_ino = current_referenced_inode_;
+            referenced_inode_->metadata->st_ino = current_referenced_inode_;
 
-            if (inode_construct_info_.block_attribute->get<block_status>(old_) == BLOCK_AVAILABLE_TO_MODIFY_0x00) {
-                inode_construct_info_.block_attribute->move<block_type, block_type_cow>(old_);
-                inode_construct_info_.block_attribute->set<block_type>(old_, COW_REDUNDANCY_BLOCK);
+            if (inode_construct_info_.block_attribute->get<BlockStatusField>(old_) == BlockStatus::Available) {
+                inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(old_);
+                inode_construct_info_.block_attribute->set<BlockTypeField>(old_, BlockType::CowRedundancy);
             } else {
-                inode_construct_info_.block_attribute->dec<index_node_referencing_number>(old_);
+                inode_construct_info_.block_attribute->dec<RefCountField>(old_);
             }
         }
     }
@@ -158,7 +158,7 @@ void cfs::inode_t::copy_on_write() // CoW entry
     }
 }
 
-void cfs::inode_t::root_cow()
+void cfs::Inode::root_cow()
 {
     if (inode_construct_info_.parent_fs_governor->global_control_flags.load().no_pointer_and_storage_cow) {
         return;
@@ -168,7 +168,7 @@ void cfs::inode_t::root_cow()
     // create a new block
     const auto new_inode_num_ = inode_construct_info_.block_manager->allocate();
     // set attributes
-    inode_construct_info_.block_attribute->set<block_type>(new_inode_num_, INDEX_NODE_BLOCK);
+    inode_construct_info_.block_attribute->set<BlockTypeField>(new_inode_num_, BlockType::IndexNode);
 
     /// dump my own data to new inode
     {
@@ -180,7 +180,7 @@ void cfs::inode_t::root_cow()
     const auto old_ = current_referenced_inode_;
     current_referenced_inode_ = new_inode_num_; // get new inode
     referenced_inode_.reset();
-    referenced_inode_ = std::make_unique<cfs_inode_service_t>(new_inode_num_,
+    referenced_inode_ = std::make_unique<InodeData>(new_inode_num_,
                                                               inode_construct_info_.parent_fs_governor,
                                                               inode_construct_info_.block_manager,
                                                               inode_construct_info_.journal,
@@ -201,7 +201,7 @@ void cfs::inode_t::root_cow()
     // [STATIC DATA]        -> Uncompressed, placeholder
     // [DENTRY ENTRY]
 
-    const auto bitmap_dump = referenced_inode_->block_manager_->dump_bitmap_data();
+    const auto bitmap_dump = referenced_inode_->block_manager_->dump_bitmap();
     // const auto attribute_dump = referenced_inode_->block_attribute_->dump();
     std::vector<uint8_t> inode_metadata(referenced_inode_->block_size_);
     std::memcpy(inode_metadata.data(), referenced_inode_->inode_effective_lock_.data(),
@@ -236,23 +236,23 @@ void cfs::inode_t::root_cow()
     save_dentry_unblocked();
 
     // relink root
-    inode_construct_info_.parent_fs_governor->cfs_header_block.set_info<root_inode_pointer>(new_inode_num_);
-    referenced_inode_->cfs_inode_attribute->st_ino = new_inode_num_;
+    inode_construct_info_.parent_fs_governor->header.set_info<RootInodePointerField>(new_inode_num_);
+    referenced_inode_->metadata->st_ino = new_inode_num_;
 
     // change old to redundancy
-    if (inode_construct_info_.block_attribute->get<block_status>(old_) == BLOCK_AVAILABLE_TO_MODIFY_0x00) {
-        inode_construct_info_.block_attribute->move<block_type, block_type_cow>(old_);
-        inode_construct_info_.block_attribute->set<block_type>(old_, COW_REDUNDANCY_BLOCK);
+    if (inode_construct_info_.block_attribute->get<BlockStatusField>(old_) == BlockStatus::Available) {
+        inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(old_);
+        inode_construct_info_.block_attribute->set<BlockTypeField>(old_, BlockType::CowRedundancy);
     } else {
-        inode_construct_info_.block_attribute->dec<index_node_referencing_number>(old_);
+        inode_construct_info_.block_attribute->dec<RefCountField>(old_);
     }
 }
 
-uint64_t cfs::inode_t::copy_on_write_invoked_from_child(const uint64_t cow_index, const std::vector<uint8_t> &content)
+uint64_t cfs::Inode::copy_on_write_invoked_from_child(const uint64_t cow_index, const std::vector<uint8_t> &content)
 {
     // check if we are a snapshot entry
-    cfs_assert_simple(inode_construct_info_.block_attribute->get<block_status>(current_referenced_inode_)
-        != BLOCK_FROZEN_AND_IS_ENTRY_POINT_OF_SNAPSHOTS_0x01);
+    cfs_assert_simple(inode_construct_info_.block_attribute->get<BlockStatusField>(current_referenced_inode_)
+        != BlockStatus::SnapshotEntryPoint);
     // const auto old_ = current_referenced_inode_;
     copy_on_write();
 
@@ -267,7 +267,7 @@ uint64_t cfs::inode_t::copy_on_write_invoked_from_child(const uint64_t cow_index
 
     // copy over
     const auto new_block = inode_construct_info_.block_manager->allocate();
-    inode_construct_info_.block_attribute->set<block_type>(new_block, INDEX_NODE_BLOCK);
+    inode_construct_info_.block_attribute->set<BlockTypeField>(new_block, BlockType::IndexNode);
     const auto new_lock = referenced_inode_->lock_page(new_block);
     cfs_assert_simple(content.size() == static_info_->block_size);
     std::memcpy(new_lock->data(), content.data(), content.size());
@@ -287,19 +287,19 @@ uint64_t cfs::inode_t::copy_on_write_invoked_from_child(const uint64_t cow_index
     return new_block;
 }
 
-cfs::inode_t::inode_t(
+cfs::Inode::Inode(
     const uint64_t index,
-    filesystem *parent_fs_governor,
-    cfs_block_manager_t *block_manager,
-    cfs_journaling_t *journal,
-    cfs_block_attribute_access_t *block_attribute,
-    inode_t *parent_inode)
+    Volume *parent_fs_governor,
+    BlockAllocator *block_manager,
+    Journal *journal,
+    BlockAttributeTable *block_attribute,
+    Inode *parent_inode)
 :
     parent_inode_(parent_inode),
     static_info_(&parent_fs_governor->static_info_)
 {
     current_referenced_inode_ = index;
-    referenced_inode_ = std::make_unique<cfs_inode_service_t>(index, parent_fs_governor, block_manager, journal, block_attribute);
+    referenced_inode_ = std::make_unique<InodeData>(index, parent_fs_governor, block_manager, journal, block_attribute);
     inode_construct_info_ = {
         .parent_fs_governor = parent_fs_governor,
         .block_manager = block_manager,
@@ -308,95 +308,95 @@ cfs::inode_t::inode_t(
     };
 }
 
-void cfs::inode_t::resize(const uint64_t size)
+void cfs::Inode::resize(const uint64_t size)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     referenced_inode_->resize(size);
 }
 
-uint64_t cfs::inode_t::read(char *data, const uint64_t size, const uint64_t offset)
+uint64_t cfs::Inode::read(char *data, const uint64_t size, const uint64_t offset)
 {
     std::lock_guard lock(operation_mutex_);
     return referenced_inode_->read(data, size, offset);
 }
 
-uint64_t cfs::inode_t::write(const char *data, const uint64_t size, const uint64_t offset)
+uint64_t cfs::Inode::write(const char *data, const uint64_t size, const uint64_t offset)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->write(data, size, offset);
 }
 
-void cfs::inode_t::chdev(const dev_t dev)
+void cfs::Inode::chdev(const dev_t dev)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->chdev(dev);
 }
 
-void cfs::inode_t::chrdev(const dev_t dev)
+void cfs::Inode::chrdev(const dev_t dev)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->chrdev(dev);
 }
 
-void cfs::inode_t::chmod(const mode_t mode)
+void cfs::Inode::chmod(const mode_t mode)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->chmod(mode);
 }
 
-void cfs::inode_t::chown(const uid_t uid, const gid_t gid)
+void cfs::Inode::chown(const uid_t uid, const gid_t gid)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->chown(uid, gid);
 }
 
-void cfs::inode_t::set_atime(const timespec st_atim)
+void cfs::Inode::set_atime(const timespec st_atim)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
     return referenced_inode_->set_atime(st_atim);
 }
 
-void cfs::inode_t::set_ctime(const timespec st_ctim)
+void cfs::Inode::set_ctime(const timespec st_ctim)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
-    return referenced_inode_->set_atime(st_ctim);
+    return referenced_inode_->set_ctime(st_ctim);
 }
 
-void cfs::inode_t::set_mtime(const timespec st_mtim)
+void cfs::Inode::set_mtime(const timespec st_mtim)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
-    return referenced_inode_->set_atime(st_mtim);
+    return referenced_inode_->set_mtime(st_mtim);
 }
 
-uint64_t cfs::inode_t::size()
+uint64_t cfs::Inode::size()
 {
     std::lock_guard lock(operation_mutex_);
     return size_unblocked();
 }
 
-cfs::stat cfs::inode_t::get_stat()
+cfs::stat cfs::Inode::get_stat()
 {
     std::lock_guard lock(operation_mutex_);
     return get_stat_unblocked();
 }
 
-cfs::dentry_t::dentry_t(
+cfs::Directory::Directory(
     const uint64_t index,
-    filesystem *parent_fs_governor,
-    cfs_block_manager_t *block_manager,
-    cfs_journaling_t *journal,
-    cfs_block_attribute_access_t *block_attribute,
-    inode_t *parent_inode)
-: inode_t(index, parent_fs_governor, block_manager, journal, block_attribute, parent_inode)
+    Volume *parent_fs_governor,
+    BlockAllocator *block_manager,
+    Journal *journal,
+    BlockAttributeTable *block_attribute,
+    Inode *parent_inode)
+: Inode(index, parent_fs_governor, block_manager, journal, block_attribute, parent_inode)
 {
     if (inode_type() != S_IFDIR) {
         throw error::cannot_initialize_dentry_on_non_dentry_inodes();
@@ -405,7 +405,7 @@ cfs::dentry_t::dentry_t(
     read_dentry_unblocked();
 }
 
-cfs::dentry_t::dentry_pairs_t cfs::dentry_t::ls()
+cfs::Directory::dentry_pairs_t cfs::Directory::ls()
 {
     // updated from disk and should change sync with the memory so, just read memory
     dentry_pairs_t pairs;
@@ -416,7 +416,7 @@ cfs::dentry_t::dentry_pairs_t cfs::dentry_t::ls()
     return pairs;
 }
 
-void cfs::dentry_t::unlink(const std::string & name)
+void cfs::Directory::unlink(const std::string & name)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write(); // relink
@@ -424,10 +424,10 @@ void cfs::dentry_t::unlink(const std::string & name)
     cfs_assert_simple(it != dentry_map_.end());
     const uint64_t inode_pointer = it->second;
 
-    if (inode_construct_info_.block_attribute->get<block_status>(inode_pointer) == BLOCK_AVAILABLE_TO_MODIFY_0x00)
+    if (inode_construct_info_.block_attribute->get<BlockStatusField>(inode_pointer) == BlockStatus::Available)
     {
         /// create child inode
-        inode_t target(inode_pointer,
+        Inode target(inode_pointer,
                 inode_construct_info_.parent_fs_governor,
                 inode_construct_info_.block_manager,
                 inode_construct_info_.journal,
@@ -441,11 +441,11 @@ void cfs::dentry_t::unlink(const std::string & name)
         // delink blocks one by one
         auto delink_once = [&](const std::vector<uint64_t> & list) {
             std::ranges::for_each(list, [&](const uint64_t pointer) {
-                inode_construct_info_.block_attribute->dec<index_node_referencing_number>(pointer);
+                inode_construct_info_.block_attribute->dec<RefCountField>(pointer);
             });
         };
 
-        cfs_inode_service_t target(inode_pointer,
+        InodeData target(inode_pointer,
                 inode_construct_info_.parent_fs_governor,
                 inode_construct_info_.block_manager,
                 inode_construct_info_.journal,
@@ -463,7 +463,7 @@ void cfs::dentry_t::unlink(const std::string & name)
     save_dentry_unblocked();
 }
 
-uint64_t cfs::dentry_t::erase_entry(const std::string &name)
+uint64_t cfs::Directory::erase_entry(const std::string &name)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write();
@@ -476,7 +476,7 @@ uint64_t cfs::dentry_t::erase_entry(const std::string &name)
     return inode;
 }
 
-void cfs::dentry_t::add_entry(const std::string &name, const uint64_t index)
+void cfs::Directory::add_entry(const std::string &name, const uint64_t index)
 {
     std::lock_guard lock(operation_mutex_);
     copy_on_write();
@@ -487,7 +487,7 @@ void cfs::dentry_t::add_entry(const std::string &name, const uint64_t index)
     save_dentry_unblocked();
 }
 
-void cfs::dentry_t::snapshot(const std::string &name)
+void cfs::Directory::snapshot(const std::string &name)
 {
     if (inode_construct_info_.parent_fs_governor->global_control_flags.load().no_pointer_and_storage_cow) {
         return;
@@ -497,14 +497,14 @@ void cfs::dentry_t::snapshot(const std::string &name)
     copy_on_write();
     cfs_assert_simple(parent_inode_ == nullptr);
     bool success = false;
-    g_transaction(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotCreation);
+    CFS_TRANSACTION(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotCreation);
     std::vector<uint8_t> root_raw_dump;
     uint64_t old_dentry_start_ = 0;
     std::vector<uint64_t> level3s;
 
     uint64_t new_inode_index = 0;
     {
-        auto new_inode = make_inode_unblocked<dentry_t>(name);
+        auto new_inode = make_inode_unblocked<Directory>(name);
         root_raw_dump.resize(referenced_inode_->get_stat().st_size);
         referenced_inode_->read(reinterpret_cast<char *>(root_raw_dump.data()), root_raw_dump.size(), 0);
         new_inode.write(reinterpret_cast<char *>(root_raw_dump.data()), root_raw_dump.size(), 0);
@@ -518,14 +518,14 @@ void cfs::dentry_t::snapshot(const std::string &name)
     for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
     {
         const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->blk_at(i) && attr.block_status == BLOCK_AVAILABLE_TO_MODIFY_0x00) {
-            inode_construct_info_.block_attribute->set<block_status>(i, BLOCK_FROZEN_AND_IS_SNAPSHOT_REGULAR_BLOCK_0x02);
+        if (inode_construct_info_.block_manager->is_allocated(i) && attr.block_status == BlockStatus::Available) {
+            inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::SnapshotBlock);
         }
     }
 
     // remove all snapshot links in new root shadow copy
     {
-        dentry_t new_dentry = dentry_t(new_inode_index,
+        Directory new_dentry = Directory(new_inode_index,
             inode_construct_info_.parent_fs_governor,
             inode_construct_info_.block_manager,
             inode_construct_info_.journal,
@@ -537,8 +537,8 @@ void cfs::dentry_t::snapshot(const std::string &name)
         // object
         for (const auto & [ptr_name, ptr]: dentry_map_local)
         {
-            if (inode_construct_info_.block_attribute->get<block_status>(ptr) == BLOCK_FROZEN_AND_IS_ENTRY_POINT_OF_SNAPSHOTS_0x01
-                || !inode_construct_info_.block_manager->blk_at(ptr) /* CoW refresh happened, and this inode was not notified */
+            if (inode_construct_info_.block_attribute->get<BlockStatusField>(ptr) == BlockStatus::SnapshotEntryPoint
+                || !inode_construct_info_.block_manager->is_allocated(ptr) /* CoW refresh happened, and this inode was not notified */
                 || ptr_name == name) // me
             {
                 new_dentry.erase_entry(ptr_name); // CoW is enforced, so any updates should not temper the root
@@ -558,11 +558,11 @@ void cfs::dentry_t::snapshot(const std::string &name)
 
     // dump bitmap
     const auto map_size = static_info_->data_table_end - static_info_->data_table_start;
-    auto bitmap_dump = inode_construct_info_.block_manager->dump_bitmap_data();
+    auto bitmap_dump = inode_construct_info_.block_manager->dump_bitmap();
     // remove all cow blocks from this bitmap
-    class per_snapshot_bitmap_t : public bitmap_base {
+    class SnapshotBitmapView : public Bitmap {
     public:
-        explicit per_snapshot_bitmap_t(uint8_t * data, const uint64_t size)
+        explicit SnapshotBitmapView(uint8_t * data, const uint64_t size)
         {
             init_data_array = [&](const uint64_t)->bool
             {
@@ -576,7 +576,7 @@ void cfs::dentry_t::snapshot(const std::string &name)
         map_size); // particles. bytes are calculated automatically
 
     for (uint64_t i = 0; i < map_size; i++) {
-        if (per_snapshot_bitmap.get_bit(i) && inode_construct_info_.block_attribute->get<block_type>(i) == COW_REDUNDANCY_BLOCK) {
+        if (per_snapshot_bitmap.get_bit(i) && inode_construct_info_.block_attribute->get<BlockTypeField>(i) == BlockType::CowRedundancy) {
             per_snapshot_bitmap.set_bit(i, false); // remove it when it's just CoW
         }
     }
@@ -632,27 +632,27 @@ void cfs::dentry_t::snapshot(const std::string &name)
     for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
     {
         const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->blk_at(i))
+        if (inode_construct_info_.block_manager->is_allocated(i))
         {
-            if (attr.block_status == BLOCK_AVAILABLE_TO_MODIFY_0x00) {
-                inode_construct_info_.block_attribute->set<block_status>(i, BLOCK_FROZEN_AND_IS_SNAPSHOT_REGULAR_BLOCK_0x02);
+            if (attr.block_status == BlockStatus::Available) {
+                inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::SnapshotBlock);
             }
 
-            if (attr.block_type != COW_REDUNDANCY_BLOCK) {
-                inode_construct_info_.block_attribute->set<index_node_referencing_number>(i, 2); // reset to 2
+            if (attr.block_type != BlockType::CowRedundancy) {
+                inode_construct_info_.block_attribute->set<RefCountField>(i, 2); // reset to 2
             }
         }
     }
 
     // set new inode as snapshot entry point
-    inode_construct_info_.block_attribute->set<block_status>(new_inode_index,
-                                                             BLOCK_FROZEN_AND_IS_ENTRY_POINT_OF_SNAPSHOTS_0x01);
+    inode_construct_info_.block_attribute->set<BlockStatusField>(new_inode_index,
+                                                             BlockStatus::SnapshotEntryPoint);
 
     inode_construct_info_.parent_fs_governor->sync(); // sync when snapshot
     success = true;
 }
 
-void cfs::dentry_t::revert(const std::string &name)
+void cfs::Directory::revert(const std::string &name)
 {
     if (inode_construct_info_.parent_fs_governor->global_control_flags.load().no_pointer_and_storage_cow) {
         return;
@@ -661,7 +661,7 @@ void cfs::dentry_t::revert(const std::string &name)
     std::lock_guard<std::mutex> lock(operation_mutex_);
     cfs_assert_simple(parent_inode_ == nullptr); // force root
     bool success = false;
-    g_transaction(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotCreation);
+    CFS_TRANSACTION(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotCreation);
 
     const auto ptr = dentry_map_.find(name);
     cfs_assert_simple(ptr != dentry_map_.end());
@@ -669,11 +669,11 @@ void cfs::dentry_t::revert(const std::string &name)
     // remove all post snapshot changes
     for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
     {
-        if (inode_construct_info_.block_manager->blk_at(i))
+        if (inode_construct_info_.block_manager->is_allocated(i))
         {
-            if (inode_construct_info_.block_attribute->get<block_status>(i) == BLOCK_AVAILABLE_TO_MODIFY_0x00) {
-                inode_construct_info_.block_attribute->move<block_type, block_type_cow>(i);
-                inode_construct_info_.block_attribute->set<block_type>(i, COW_REDUNDANCY_BLOCK);
+            if (inode_construct_info_.block_attribute->get<BlockStatusField>(i) == BlockStatus::Available) {
+                inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(i);
+                inode_construct_info_.block_attribute->set<BlockTypeField>(i, BlockType::CowRedundancy);
             }
         }
     }
@@ -681,7 +681,7 @@ void cfs::dentry_t::revert(const std::string &name)
     // backup snapshot entries
     std::vector < std::pair < std::string, uint64_t > > snapshot_entry_list;
     for (const auto & [pointer_name, pointer] : dentry_map_) {
-        if (inode_construct_info_.block_attribute->get<block_status>(pointer) == BLOCK_FROZEN_AND_IS_ENTRY_POINT_OF_SNAPSHOTS_0x01) {
+        if (inode_construct_info_.block_attribute->get<BlockStatusField>(pointer) == BlockStatus::SnapshotEntryPoint) {
             snapshot_entry_list.emplace_back(pointer_name, pointer);
         }
     }
@@ -691,7 +691,7 @@ void cfs::dentry_t::revert(const std::string &name)
     // make a dentry from that
     current_referenced_inode_ = inode_pointer;
     referenced_inode_.reset();
-    referenced_inode_ = std::make_unique<cfs_inode_service_t>(inode_pointer,
+    referenced_inode_ = std::make_unique<InodeData>(inode_pointer,
         inode_construct_info_.parent_fs_governor,
         inode_construct_info_.block_manager,
         inode_construct_info_.journal,
@@ -718,14 +718,14 @@ void cfs::dentry_t::revert(const std::string &name)
     for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
     {
         const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->blk_at(i))
+        if (inode_construct_info_.block_manager->is_allocated(i))
         {
-            if (attr.block_status == BLOCK_AVAILABLE_TO_MODIFY_0x00) {
-                inode_construct_info_.block_attribute->set<block_status>(i, BLOCK_FROZEN_AND_IS_SNAPSHOT_REGULAR_BLOCK_0x02);
+            if (attr.block_status == BlockStatus::Available) {
+                inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::SnapshotBlock);
             }
 
-            if (attr.block_type != COW_REDUNDANCY_BLOCK) {
-                inode_construct_info_.block_attribute->set<index_node_referencing_number>(i, 2);
+            if (attr.block_type != BlockType::CowRedundancy) {
+                inode_construct_info_.block_attribute->set<RefCountField>(i, 2);
             }
         }
     }
@@ -734,17 +734,17 @@ void cfs::dentry_t::revert(const std::string &name)
     for (uint64_t i = 0; i < static_info_->data_table_end - static_info_->data_table_start; i++)
     {
         const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->blk_at(i)) {
+        if (inode_construct_info_.block_manager->is_allocated(i)) {
             non_cow_blocks += (attr.block_type != 0x00) ? 1 : 0;
         }
     }
 
-    inode_construct_info_.parent_fs_governor->cfs_header_block.set_info<allocated_non_cow_blocks>(non_cow_blocks);
+    inode_construct_info_.parent_fs_governor->header.set_info<AllocatedNonCowBlocksField>(non_cow_blocks);
     inode_construct_info_.parent_fs_governor->sync(); // sync when snapshot
     success = true;
 }
 
-void cfs::dentry_t::delete_snapshot(const std::string &name)
+void cfs::Directory::delete_snapshot(const std::string &name)
 {
     if (inode_construct_info_.parent_fs_governor->global_control_flags.load().no_pointer_and_storage_cow) {
         return;
@@ -754,7 +754,7 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     copy_on_write();
     cfs_assert_simple(parent_inode_ == nullptr);
     bool success = false;
-    g_transaction(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotCreation);
+    CFS_TRANSACTION(inode_construct_info_.journal, success, GlobalTransaction_Major_SnapshotCreation);
 
     const auto ptr = dentry_map_.find(name);
     cfs_assert_simple(ptr != dentry_map_.end());
@@ -764,8 +764,8 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     auto delete_blocks = [this](const std::vector<uint64_t> & blk)
     {
         std::ranges::for_each(blk, [this](const uint64_t p) {
-            inode_construct_info_.block_attribute->move<block_type, block_type_cow>(p); // backup block type
-            inode_construct_info_.block_attribute->set<block_type>(p, COW_REDUNDANCY_BLOCK); // set that as redundancy
+            inode_construct_info_.block_attribute->move<BlockTypeField, BlockTypeCowField>(p); // backup block type
+            inode_construct_info_.block_attribute->set<BlockTypeField>(p, BlockType::CowRedundancy); // set that as redundancy
         });
     };
 
@@ -776,11 +776,11 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     std::vector < std::pair < uint64_t /* snapshot creation time */, uint64_t /* snapshot entry index */ > > generation_reference_table;
     for (const auto & pointer: dentry_map_ | std::views::values)
     {
-        if (inode_construct_info_.block_attribute->get<block_status>(pointer)
-            == BLOCK_FROZEN_AND_IS_ENTRY_POINT_OF_SNAPSHOTS_0x01)
+        if (inode_construct_info_.block_attribute->get<BlockStatusField>(pointer)
+            == BlockStatus::SnapshotEntryPoint)
         {
             /// create a static index node
-            inode_t inode(pointer,
+            Inode inode(pointer,
                 inode_construct_info_.parent_fs_governor,
                 inode_construct_info_.block_manager,
                 inode_construct_info_.journal,
@@ -800,12 +800,12 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     /// FIND OUT GENERAL PROGRESSIONS ///
     /////////////////////////////////////
     /// now, compare map to map, find out generational progression
-    struct generation_t {
+    struct SnapshotGeneration {
         std::vector<uint8_t> bitmap;
         std::vector<uint8_t> attributes;
     };
 
-    struct result_t {
+    struct GenerationDiff {
         std::vector<uint64_t> these_blocks_allocated_during_this_gen;
         std::vector<uint64_t> these_blocks_removed_during_this_gen;
 
@@ -814,9 +814,9 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
         uint64_t after = 0;
     };
 
-    class per_snapshot_bitmap_t : public bitmap_base {
+    class SnapshotBitmapView : public Bitmap {
     public:
-        explicit per_snapshot_bitmap_t(uint8_t * data, const uint64_t size)
+        explicit SnapshotBitmapView(uint8_t * data, const uint64_t size)
         {
             init_data_array = [&](const uint64_t)->bool
             {
@@ -828,14 +828,14 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
         }
     };
 
-    auto compare_generations = [](generation_t & before, generation_t & after,  const uint64_t particles)->result_t
+    auto compare_generations = [](SnapshotGeneration & before, SnapshotGeneration & after,  const uint64_t particles)->GenerationDiff
     {
-        per_snapshot_bitmap_t bitmap_before(before.bitmap.data(), particles);
-        per_snapshot_bitmap_t bitmap_after(after.bitmap.data(), particles);
-        result_t result;
+        SnapshotBitmapView bitmap_before(before.bitmap.data(), particles);
+        SnapshotBitmapView bitmap_after(after.bitmap.data(), particles);
+        GenerationDiff result;
 
-        auto get_attribute_by_index = [](const uint64_t index, const std::vector<uint8_t> & attributes)->cfs_block_attribute_t {
-            cfs_block_attribute_t ret{};
+        auto get_attribute_by_index = [](const uint64_t index, const std::vector<uint8_t> & attributes)->BlockAttribute {
+            BlockAttribute ret{};
             std::memcpy(&ret, attributes.data() + index * sizeof(ret), sizeof(ret));
             return ret;
         };
@@ -863,12 +863,12 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     tsl::hopscotch_map<uint64_t, std::vector<uint8_t>> bitmaps_from_all_snapshots;
     tsl::hopscotch_map<uint64_t, std::vector<uint8_t>> attributes_from_all_snapshots;
     const auto map_size = static_info_->data_table_end - static_info_->data_table_start;
-    auto read_bitmap_and_attributes_from_snapshot_entry_point = [&](const uint64_t snapshot_entry_index, const dentry_t * dentry = nullptr)
+    auto read_bitmap_and_attributes_from_snapshot_entry_point = [&](const uint64_t snapshot_entry_index, const Directory * dentry = nullptr)
     {
-        std::unique_ptr < dentry_t > dentry_unique_ptr;
+        std::unique_ptr < Directory > dentry_unique_ptr;
         if (dentry == nullptr)
         {
-            dentry_unique_ptr = std::make_unique<dentry_t>(snapshot_entry_index,
+            dentry_unique_ptr = std::make_unique<Directory>(snapshot_entry_index,
                 inode_construct_info_.parent_fs_governor,
                 inode_construct_info_.block_manager,
                 inode_construct_info_.journal,
@@ -903,8 +903,8 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     }
 
     // bitwise comparison
-    tsl::hopscotch_map < uint64_t /* any of the before or after */, std::vector < result_t * > > bitwise_comparison_results;
-    std::vector < std::unique_ptr < result_t > > results;
+    tsl::hopscotch_map < uint64_t /* any of the before or after */, std::vector < GenerationDiff * > > bitwise_comparison_results;
+    std::vector < std::unique_ptr < GenerationDiff > > results;
     {
         const uint64_t offset_end = generation_reference_table.size() - 2;
         // say we have 3 generations {0, 1, 2}, compare [0,1], [1,2], offset end = 3 - 2
@@ -914,12 +914,12 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
             const auto particles = static_info_->data_table_end - static_info_->data_table_start;
             const uint64_t before_index = generation_reference_table[i].second; // first is time, second is index
             const uint64_t after_index = generation_reference_table[i + 1].second;
-            generation_t generation_before {
+            SnapshotGeneration generation_before {
                 .bitmap = bitmaps_from_all_snapshots.at(before_index),
                 .attributes = attributes_from_all_snapshots.at(before_index),
             };
 
-            generation_t generation_after{
+            SnapshotGeneration generation_after{
                 .bitmap = bitmaps_from_all_snapshots.at(after_index),
                 .attributes = attributes_from_all_snapshots.at(after_index),
             };
@@ -928,7 +928,7 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
             result.before = before_index;
             result.after = after_index;
 
-            results.emplace_back(std::make_unique<result_t>(result));
+            results.emplace_back(std::make_unique<GenerationDiff>(result));
             bitwise_comparison_results[before_index].emplace_back(results.back().get());
             bitwise_comparison_results[after_index].emplace_back(results.back().get());
         }
@@ -942,7 +942,7 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     //  * never referenced by previous generations, that is, allocated by this generation
     //  * never referenced by later generations, that is, deleted after this generation
     const auto comparison_results = bitwise_comparison_results.at(target_index);
-    result_t * before_progression = nullptr, * after_progression = nullptr;
+    GenerationDiff * before_progression = nullptr, * after_progression = nullptr;
     for (const auto & result : comparison_results)
     {
         if (result->after == target_index) {
@@ -957,9 +957,9 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     auto remove_snapshot_entry_occupied_blocks = [&]
     {
         // remove blocks occupied by snapshot entry point
-        cfs_inode_service_t::linearized_block_t occupied_blocks;
+        InodeData::LinearizedBlocks occupied_blocks;
         {
-            auto dentry = dentry_t(target_index,
+            auto dentry = Directory(target_index,
                 inode_construct_info_.parent_fs_governor,
                 inode_construct_info_.block_manager,
                 inode_construct_info_.journal,
@@ -1004,10 +1004,10 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
         delete_blocks(after_progression->these_blocks_removed_during_this_gen);
         // calculate overlaps
         std::vector<uint8_t> actual_blocks_used_by_real_root((static_info_->data_bitmap_end - static_info_->data_bitmap_start) * static_info_->block_size, 0);
-        per_snapshot_bitmap_t this_root_bitmap(actual_blocks_used_by_real_root.data(), map_size);
+        SnapshotBitmapView this_root_bitmap(actual_blocks_used_by_real_root.data(), map_size);
         auto venture_non_dentry = [&](const uint64_t index)
         {
-            cfs_inode_service_t inode(index, inode_construct_info_.parent_fs_governor,
+            InodeData inode(index, inode_construct_info_.parent_fs_governor,
                 inode_construct_info_.block_manager,
                 inode_construct_info_.journal,
                 inode_construct_info_.block_attribute); // OK DO NOT MODIFY THIS DENTRY!!!
@@ -1024,7 +1024,7 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
 
         auto venture_dentry = [&](const uint64_t index)
         {
-            dentry_t inode(index, inode_construct_info_.parent_fs_governor,
+            Directory inode(index, inode_construct_info_.parent_fs_governor,
                 inode_construct_info_.block_manager,
                 inode_construct_info_.journal,
                 inode_construct_info_.block_attribute, nullptr); // OK DO NOT MODIFY THIS DENTRY!!!
@@ -1045,7 +1045,7 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
         {
             mode_t mode = 0;
             {
-                cfs_inode_service_t inode(index, inode_construct_info_.parent_fs_governor,
+                InodeData inode(index, inode_construct_info_.parent_fs_governor,
                     inode_construct_info_.block_manager,
                     inode_construct_info_.journal,
                     inode_construct_info_.block_attribute);
@@ -1065,8 +1065,8 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
         // mark all children except entry point
         for (const auto & pointer : dentry_map_ | std::views::values)
         {
-            if (inode_construct_info_.block_attribute->get<block_status>(pointer)
-                != BLOCK_FROZEN_AND_IS_ENTRY_POINT_OF_SNAPSHOTS_0x01)
+            if (inode_construct_info_.block_attribute->get<BlockStatusField>(pointer)
+                != BlockStatus::SnapshotEntryPoint)
             {
                 venture_from_one_entry(pointer);
             }
@@ -1086,8 +1086,8 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
         // now, this_root_bitmap contains data that only referenced by root, remove all other data
         for (uint64_t i = 0; i < map_size; i++)
         {
-            if (inode_construct_info_.block_manager->blk_at(i)
-                && inode_construct_info_.block_attribute->get<block_type>(i) != COW_REDUNDANCY_BLOCK
+            if (inode_construct_info_.block_manager->is_allocated(i)
+                && inode_construct_info_.block_attribute->get<BlockTypeField>(i) != BlockType::CowRedundancy
                 && !this_root_bitmap.get_bit(i))
             {
                 // allocated, non-redundancy, BUT!, not present in root tree in any way or form
@@ -1104,8 +1104,8 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
         {
             if (this_root_bitmap.get_bit(i))
             {
-                inode_construct_info_.block_attribute->set<index_node_referencing_number>(i, 1);
-                inode_construct_info_.block_attribute->set<block_status>(i, BLOCK_AVAILABLE_TO_MODIFY_0x00);
+                inode_construct_info_.block_attribute->set<RefCountField>(i, 1);
+                inode_construct_info_.block_attribute->set<BlockStatusField>(i, BlockStatus::Available);
             }
         }
     }
@@ -1131,12 +1131,12 @@ void cfs::dentry_t::delete_snapshot(const std::string &name)
     for (uint64_t i = 0; i < map_size; i++)
     {
         const auto attr = inode_construct_info_.block_attribute->get(i);
-        if (inode_construct_info_.block_manager->blk_at(i)) {
+        if (inode_construct_info_.block_manager->is_allocated(i)) {
             non_cow_blocks += (attr.block_type != 0x00) ? 1 : 0;
         }
     }
 
-    inode_construct_info_.parent_fs_governor->cfs_header_block.set_info<allocated_non_cow_blocks>(non_cow_blocks);
+    inode_construct_info_.parent_fs_governor->header.set_info<AllocatedNonCowBlocksField>(non_cow_blocks);
     inode_construct_info_.parent_fs_governor->sync(); // sync
     success = true;
 }

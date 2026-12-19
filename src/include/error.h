@@ -8,14 +8,14 @@
 
 namespace cfs::error
 {
-    class generalCFSbaseError : public std::exception
+    class Error : public std::exception
     {
     protected:
         std::string message;
 
     public:
-        explicit generalCFSbaseError(const std::string& msg, bool include_backtrace_msg = false);
-        ~generalCFSbaseError() override = default;
+        explicit Error(const std::string& msg, bool include_backtrace_msg = false);
+        ~Error() override = default;
         [[nodiscard]] const char* what() const noexcept override { return message.c_str(); }
     };
 }
@@ -23,7 +23,7 @@ namespace cfs::error
 #define make_simple_error_class(name)                                                           \
 namespace cfs::error                                                                            \
 {                                                                                               \
-    class name final : public generalCFSbaseError {                                             \
+    class name final : public Error {                                             \
     private:                                                                                    \
         template < typename Type >                                                              \
         void msg_conj(const Type & msg) { oss << msg; }                                         \
@@ -32,13 +32,13 @@ namespace cfs::error                                                            
                                                                                                 \
     public:                                                                                     \
         template <typename... Args>                                                             \
-        explicit name(const Args& ...args) : generalCFSbaseError("<INSERT ERROR MESSAGE HERE>") \
+        explicit name(const Args& ...args) : Error("<INSERT ERROR MESSAGE HERE>") \
         {                                                                                       \
             msg_conj(#name ": ");                                                               \
             (msg_conj(args), ...);                                                              \
             cfs::utils::replace_all(message, "<INSERT ERROR MESSAGE HERE>", oss.str());         \
         }                                                                                       \
-        name() : generalCFSbaseError(#name) { }                                                 \
+        name() : Error(#name) { }                                                 \
         ~name() override = default;                                                             \
     };                                                                                          \
 }
@@ -46,7 +46,7 @@ namespace cfs::error                                                            
 #define make_simple_error_class_traceable(name)                                                         \
 namespace cfs::error                                                                                    \
 {                                                                                                       \
-    class name final : public generalCFSbaseError {                                                     \
+    class name final : public Error {                                                     \
     private:                                                                                            \
         template < typename Type >                                                                      \
         void msg_conj(const Type & msg) { oss << msg; }                                                 \
@@ -55,13 +55,13 @@ namespace cfs::error                                                            
                                                                                                         \
     public:                                                                                             \
         template <typename... Args>                                                                     \
-        explicit name(const Args& ...args) : generalCFSbaseError("<INSERT ERROR MESSAGE HERE>", true)   \
+        explicit name(const Args& ...args) : Error("<INSERT ERROR MESSAGE HERE>", true)   \
         {                                                                                               \
             msg_conj(#name ": ");                                                                       \
             (msg_conj(args), ...);                                                                      \
             cfs::utils::replace_all(message, "<INSERT ERROR MESSAGE HERE>", oss.str());                 \
         }                                                                                               \
-        name() : generalCFSbaseError(#name, true) { }                                                   \
+        name() : Error(#name, true) { }                                                   \
         ~name() override = default;                                                                     \
     };                                                                                                  \
 }

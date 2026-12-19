@@ -4,7 +4,7 @@
 #include "version.h"
 
 using namespace cfs;
-utils::PreDefinedArgumentType::PreDefinedArgument fsckMainArgument = {
+utils::OptionSpecList fsckMainArgument = {
     { .short_name = 'h',    .long_name = "help",        .argument_required = false,     .description = "Show help" },
     { .short_name = 'v',    .long_name = "version",     .argument_required = false,     .description = "Show version" },
     { .short_name = 'p',    .long_name = "path",        .argument_required = true,      .description = "Path to CFS archive file" },
@@ -15,7 +15,7 @@ int fsck_main(int argc, char** argv)
 {
     try
     {
-        const utils::PreDefinedArgumentType PreDefinedArguments(fsckMainArgument);
+        const utils::OptionSpecs PreDefinedArguments(fsckMainArgument);
         utils::ArgumentParser ArgumentParser(argc, argv, PreDefinedArguments);
         const auto parsed = ArgumentParser.parse();
         if (parsed.contains("help")) {

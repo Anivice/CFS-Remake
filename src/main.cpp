@@ -3,16 +3,17 @@
 #include <memory>
 #include <sstream>
 #include "colors.h"
-#include "generalCFSbaseError.h"
+#include "error.h"
 #include "utils.h"
 #include "args.h"
 #include "routes.h"
 #include "version.h"
-#include "CowFileSystem.h"
+#include "filesystem.h"
+#include "shell.h"
 
 namespace utils = cfs::utils;
 
-utils::PreDefinedArgumentType::PreDefinedArgument MainArgument = {
+utils::OptionSpecList MainArgument = {
     { .short_name = 'h', .long_name = "help",       .argument_required = false, .description = "Show help" },
     { .short_name = 'v', .long_name = "version",    .argument_required = false, .description = "Show version" },
     { .short_name = 'p', .long_name = "path",       .argument_required = true,  .description = "Path to CFS archive file" },
@@ -59,7 +60,7 @@ int main(int argc, char** argv)
         }
 
         if (is_terminal) ilog("CFS utility version " CFS_IMPLEMENT_VERSION " (standard revision number " CFS_STANDARD_VERSION ")\n");
-        const utils::PreDefinedArgumentType PreDefinedArguments(MainArgument);
+        const utils::OptionSpecs PreDefinedArguments(MainArgument);
         utils::ArgumentParser ArgumentParser(argc, argv, PreDefinedArguments);
         const auto parsed = ArgumentParser.parse();
         if (parsed.contains("help")) {
@@ -107,9 +108,11 @@ int main(int argc, char** argv)
 
         if (parsed.contains("path"))
         {
-            cfs::CowFileSystem CowFileSystem(parsed["path"]);
+            cfs::FileSystem fs(parsed["path"]);
+#ifdef CFS_COMMAND_UTILITY
+            cfs::Shell shell(fs);
             if (!parsed.contains('c')) {
-                CowFileSystem.readline();
+                shell.run_interactive();
             } else {
                 const std::string cmd = parsed['c'];
                 std::stringstream ss(cmd);
@@ -122,8 +125,12 @@ int main(int argc, char** argv)
                     else
                         break;
                 }
-                CowFileSystem.command_main_entry_point(args);
+                shell.execute(args);
             }
+#else
+            elog("This build has no command utility; rebuild with -DBUILD_WITH_COMMAND=True\n");
+            return EXIT_FAILURE;
+#endif
         } else {
             throw std::invalid_argument("Missing CFS file path");
         }

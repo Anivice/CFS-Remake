@@ -1,90 +1,58 @@
-#ifndef CFS_COWFILESYSTEM_H
-#define CFS_COWFILESYSTEM_H
+#ifndef CFS_FILESYSTEM_H
+#define CFS_FILESYSTEM_H
 
 #include "utils.h"
-#include "commandTemplateTree.h"
 #include <vector>
 #include <string>
-#include "cfsBasicComponents.h"
+#include "block_allocator.h"
+#include "block_attribute_table.h"
+#include "block_bitmap.h"
+#include "journal.h"
+#include "volume.h"
 #include <sys/statvfs.h>
 #include <filesystem>
 #include "inode.h"
 
 namespace cfs
 {
-    class CowFileSystem {
+    class FileSystem {
+        friend class Shell;
+
     private:
-        std::string cfs_pwd_ = "/";
-        filesystem cfs_basic_filesystem_;
-        cfs_journaling_t journaling_;
-        cfs_bitmap_block_mirroring_t mirrored_bitmap_;
-        cfs_block_attribute_access_t block_attribute_;
-        cfs_block_manager_t block_manager_;
+        Volume cfs_basic_filesystem_;
+        Journal journaling_;
+        MirroredBlockBitmap mirrored_bitmap_;
+        BlockAttributeTable block_attribute_;
+        BlockAllocator block_manager_;
 
     public:
         void set_nocow() { cfs_basic_filesystem_.global_control_flags.store({ .no_pointer_and_storage_cow = 1 }); }
 
-        explicit CowFileSystem(const std::string & path) :
+        explicit FileSystem(const std::string & path) :
             cfs_basic_filesystem_(path),
             journaling_(&cfs_basic_filesystem_),
             mirrored_bitmap_(&cfs_basic_filesystem_, &journaling_),
             block_attribute_(&cfs_basic_filesystem_, &journaling_),
-            block_manager_(&mirrored_bitmap_, &cfs_basic_filesystem_.cfs_header_block, &block_attribute_, &journaling_)
+            block_manager_(&mirrored_bitmap_, &cfs_basic_filesystem_.header, &block_attribute_, &journaling_)
         { }
 
     private:
-        /// wrapper for ls_pwd
-        std::vector <std::string> ls_under_pwd_of_cfs(const std::string & /* type is always cfs */);
-
-        static void help();
-        static void help_at(const std::vector<std::string> &vec);
-        static void version();
-
-        void debug_cat_ditmap();
-        void debug_cat_journal();
-        void debug_cat_attribute(const std::vector<std::string> &vec);
-        void debug_cat_head();
-        void debug_check_hash5();
-        void ls(const std::vector<std::string> &vec);
-        void copy_to_host(const std::vector<std::string> &vec);
-        void copy_from_host(const std::vector<std::string> &vec);
-        void mkdir(const std::vector<std::string> &vec);
-        void rmdir(const std::vector<std::string> &vec);
-        void del(const std::vector<std::string> &vec);
-        void free();
-        void cd(const std::vector<std::string> &vec);
-        void pwd();
-        void copy(const std::vector<std::string> &vec);
-        void move(const std::vector<std::string> &vec);
-        void cat(const std::vector<std::string> &vec);
-
-        /// turn path into vector
-        static std::vector<std::string> path_to_vector(const std::string & path) noexcept;
-
-        /// calculate relative path, if the provided one is a relative path
-        /// and cancel out all the relative jumps like . and ..
-        /// return a clean path
-        /// @return clean path
-        [[nodiscard]] std::string path_calculator(const std::string & path) const noexcept;
-
         using deferenced_pairs_t = struct {
-            std::shared_ptr < inode_t > child;
-            std::vector < std::shared_ptr < dentry_t > > parents;
+            std::shared_ptr < Inode > child;
+            std::vector < std::shared_ptr < Directory > > parents;
         };
 
         using vpath_t = std::vector<std::string>;
 
-        dentry_t make_root_inode();
+        Directory make_root_inode();
 
         template < class InodeType >
-        requires (std::is_same_v<InodeType, inode_t> || std::is_same_v<InodeType, dentry_t>)
-        InodeType make_child_inode(uint64_t index, inode_t * parent) {
+        requires (std::is_same_v<InodeType, Inode> || std::is_same_v<InodeType, Directory>)
+        InodeType make_child_inode(uint64_t index, Inode * parent) {
             return InodeType(index, &cfs_basic_filesystem_, &block_manager_, &journaling_, &block_attribute_, parent);
         }
 
         deferenced_pairs_t deference_inode_from_path(vpath_t);
-
-        [[nodiscard]] std::string auto_path(const std::string & path) const;
 
         template < typename Type >
         bool is_snapshot_entry(const Type & list)
@@ -92,8 +60,8 @@ namespace cfs
             return std::ranges::any_of(list, [&](const auto & p)
             {
                 if (p == nullptr) return false;
-                if (block_attribute_.get<block_status>(p->get_stat().st_ino)
-                    == BLOCK_FROZEN_AND_IS_ENTRY_POINT_OF_SNAPSHOTS_0x01)
+                if (block_attribute_.get<BlockStatusField>(p->get_stat().st_ino)
+                    == BlockStatus::SnapshotEntryPoint)
                 {
                     return true;
                 }
@@ -104,7 +72,7 @@ namespace cfs
         template < typename Type1, typename Type2 >
         bool check_entry(const Type1 & list, const Type2 & child)
         {
-            std::vector< inode_t *> children;
+            std::vector< Inode *> children;
             children.push_back(child.get());
             return is_snapshot_entry(list) || is_snapshot_entry(children); // any_of
         };
@@ -274,20 +242,7 @@ namespace cfs
         /// get file system state
         struct statvfs do_fstat() noexcept;
 
-        /// wrapper for entry point
-        bool command_main_entry_point(const std::vector<std::string> & vec);
-
-        /// start readline utility mode
-        void readline()
-        {
-#ifdef CFS_COMMAND_UTILITY
-            cmdTpTree::read_command(
-                [&](const std::vector<std::string> & vec) { return command_main_entry_point(vec); },
-                [&](const std::string & type) { return ls_under_pwd_of_cfs(type); },
-                "cfs> ");
-#endif //CFS_COMMAND_UTILITY
-        }
     };
 } // cfs
 
-#endif //CFS_COWFILESYSTEM_H
+#endif //CFS_FILESYSTEM_H

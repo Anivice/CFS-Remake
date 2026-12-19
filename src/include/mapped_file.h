@@ -1,38 +1,38 @@
-#ifndef CFS_MMAP_H
-#define CFS_MMAP_H
+#ifndef CFS_MAPPED_FILE_H
+#define CFS_MAPPED_FILE_H
 
-#include "generalCFSbaseError.h"
+#include "error.h"
 #include <sys/mman.h>
 
 /// Cannot open file
-make_simple_error_class(BasicIOcannotOpenFile);
+make_simple_error_class(FileOpenError);
 
-namespace cfs::basic_io
+namespace cfs::io
 {
-    /// Map file to address
-    class mmap
+    /// Memory-mapped file
+    class MappedFile
     {
         int fd = -1;
         void * data_ = MAP_FAILED;
         unsigned long long int size_ = 0;
     public:
-        mmap() noexcept = default;
+        MappedFile() noexcept = default;
 
-        mmap(const mmap &) = delete;
-        mmap(mmap &&) = delete;
-        mmap & operator=(const mmap &) = delete;
-        mmap & operator=(mmap &&) = delete;
-
-        /// open the file
-        /// @param file path to file
-        /// @throws cfs::error::BasicIOcannotOpenFile Cannot mmap file
-        explicit mmap(const std::string & file) { open(file); }
-
-        ~mmap() noexcept;
+        MappedFile(const MappedFile &) = delete;
+        MappedFile(MappedFile &&) = delete;
+        MappedFile & operator=(const MappedFile &) = delete;
+        MappedFile & operator=(MappedFile &&) = delete;
 
         /// open the file
         /// @param file path to file
-        /// @throws cfs::error::BasicIOcannotOpenFile Cannot mmap file
+        /// @throws cfs::error::FileOpenError Cannot map file
+        explicit MappedFile(const std::string & file) { open(file); }
+
+        ~MappedFile() noexcept;
+
+        /// open the file
+        /// @param file path to file
+        /// @throws cfs::error::FileOpenError Cannot map file
         void open(const std::string & file);
 
         /// close the file
@@ -57,4 +57,4 @@ namespace cfs::basic_io
     };
 }
 
-#endif //CFS_MMAP_H
+#endif //CFS_MAPPED_FILE_H

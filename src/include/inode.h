@@ -1,7 +1,7 @@
 #ifndef CFS_INODE_H
 #define CFS_INODE_H
 
-#include "cfsBasicComponents.h"
+#include "inode_data.h"
 #include "tsl/hopscotch_map.h"
 #include "tsl/bhopscotch_map.h"
 
@@ -10,20 +10,20 @@ make_simple_error_class(cannot_initialize_non_dentry_on_dentry_inodes)
 
 namespace cfs
 {
-    class dentry_t; /// directory entry
+    class Directory; /// directory entry
 
     /// inode
-    class inode_t {
+    class Inode {
     protected:
         struct {
-            filesystem * parent_fs_governor;
-            cfs_block_manager_t * block_manager;
-            cfs_journaling_t * journal;
-            cfs_block_attribute_access_t * block_attribute;
+            Volume * parent_fs_governor;
+            BlockAllocator * block_manager;
+            Journal * journal;
+            BlockAttributeTable * block_attribute;
         } inode_construct_info_ { };
 
-        inode_t * parent_inode_; /// parent
-        std::unique_ptr < cfs_inode_service_t > referenced_inode_; /// referenced inode
+        Inode * parent_inode_; /// parent
+        std::unique_ptr < InodeData > referenced_inode_; /// referenced inode
         uint64_t current_referenced_inode_; /// referenced inode number
         const decltype(inode_construct_info_.parent_fs_governor->static_info_) * static_info_; /// static info so I don't have to type
         uint64_t dentry_start_ = 0; /// dentry info offset, for root metadata jump
@@ -45,7 +45,7 @@ namespace cfs
 
         [[nodiscard]] mode_t inode_type() const { return referenced_inode_->get_stat().st_mode & S_IFMT; } // POSIX types
 
-        // [DENTRY SIGNARURE] -> cfs_magick_number
+        // [DENTRY SIGNARURE] -> cfs_magic_number
         // LZ4 Compression size [int]
         // LZ4 Compressed data: [STRING]'0'[64BIT INODE]
 
@@ -65,7 +65,7 @@ namespace cfs
         /// CoW on dentry level.
         /// Changes will be reflected from child to parent one by one until it reaches root
         /// where it effectively saves all fs info before any changes occur, thus snapshots can have their
-        /// own overview of the while filesystem.
+        /// own overview of the whole filesystem.
         /// This is from WAFL (Write Anywhere File Layout), a 90s UNIX NFS (Network File System) where
         /// a concept called "per-snapshot bitmap" was firstly introduced.
         /// More info: Dave Hitz, James Lau, and Michael Malcolm: File System Design for an NFS File Server Appliance, 1994
@@ -81,10 +81,10 @@ namespace cfs
         [[nodiscard]] struct stat get_stat_unblocked() const { return this->referenced_inode_->get_stat(); }
 
         /// Return inode content size
-        uint64_t size_unblocked() const { return referenced_inode_->cfs_inode_attribute->st_size; }
+        uint64_t size_unblocked() const { return referenced_inode_->metadata->st_size; }
 
     public:
-        NO_COPY_OBJ(inode_t)
+        NO_COPY_OBJ(Inode)
 
         /// Create an inode
         /// @param index Inode index
@@ -92,14 +92,14 @@ namespace cfs
         /// @param block_manager
         /// @param journal
         /// @param block_attribute
-        /// @param parent_inode Parent inode, always dentry_t
-        inode_t(
+        /// @param parent_inode Parent inode, always Directory
+        Inode(
             uint64_t index,
-            filesystem * parent_fs_governor,
-            cfs_block_manager_t * block_manager,
-            cfs_journaling_t * journal,
-            cfs_block_attribute_access_t * block_attribute,
-            inode_t * parent_inode);
+            Volume * parent_fs_governor,
+            BlockAllocator * block_manager,
+            Journal * journal,
+            BlockAttributeTable * block_attribute,
+            Inode * parent_inode);
 
         /// Resize inode
         /// @param size New size
@@ -135,14 +135,14 @@ namespace cfs
         /// Return inode content size
         uint64_t size();
 
-        virtual ~inode_t() = default;
+        virtual ~Inode() = default;
 
-        friend class dentry_t;
+        friend class Directory;
     };
 
-    class file_t : public inode_t {
+    class RegularFile : public Inode {
     public:
-        NO_COPY_OBJ(file_t)
+        NO_COPY_OBJ(RegularFile)
 
         /// Create a non-dentry inode
         /// @param index Inode index
@@ -150,15 +150,15 @@ namespace cfs
         /// @param block_manager
         /// @param journal
         /// @param block_attribute
-        /// @param parent_inode Parent inode, always dentry_t
-        file_t(
+        /// @param parent_inode Parent inode, always Directory
+        RegularFile(
             const uint64_t index,
-            filesystem * parent_fs_governor,
-            cfs_block_manager_t * block_manager,
-            cfs_journaling_t * journal,
-            cfs_block_attribute_access_t * block_attribute,
-            inode_t * parent_inode)
-        : inode_t(index, parent_fs_governor, block_manager, journal, block_attribute, parent_inode)
+            Volume * parent_fs_governor,
+            BlockAllocator * block_manager,
+            Journal * journal,
+            BlockAttributeTable * block_attribute,
+            Inode * parent_inode)
+        : Inode(index, parent_fs_governor, block_manager, journal, block_attribute, parent_inode)
         {
             if (inode_type() == S_IFDIR) {
                 throw error::cannot_initialize_non_dentry_on_dentry_inodes();
@@ -166,7 +166,7 @@ namespace cfs
         }
     };
 
-    class dentry_t : public inode_t {
+    class Directory : public Inode {
     private:
         /// create an inode under current dentry
         /// @param name Inode dentry name
@@ -174,7 +174,7 @@ namespace cfs
         template < class InodeType > InodeType make_inode_unblocked(const std::string & name);
 
     public:
-        NO_COPY_OBJ(dentry_t)
+        NO_COPY_OBJ(Directory)
 
         /// Create a non-dentry inode
         /// @param index Inode index
@@ -182,18 +182,18 @@ namespace cfs
         /// @param block_manager
         /// @param journal
         /// @param block_attribute
-        /// @param parent_inode Parent inode, always dentry_t
-        dentry_t(
+        /// @param parent_inode Parent inode, always Directory
+        Directory(
             uint64_t index,
-            filesystem * parent_fs_governor,
-            cfs_block_manager_t * block_manager,
-            cfs_journaling_t * journal,
-            cfs_block_attribute_access_t * block_attribute,
-            inode_t * parent_inode);
+            Volume * parent_fs_governor,
+            BlockAllocator * block_manager,
+            Journal * journal,
+            BlockAttributeTable * block_attribute,
+            Inode * parent_inode);
 
         using dentry_pairs_t = tsl::hopscotch_map<std::string, uint64_t>;
 
-        /// List all dentries under current dentry_t
+        /// List all dentries under current Directory
         dentry_pairs_t ls();
 
         /// unlink one inode
@@ -225,7 +225,7 @@ namespace cfs
     };
 
     template<class InodeType>
-    InodeType dentry_t::make_inode_unblocked(const std::string &name)
+    InodeType Directory::make_inode_unblocked(const std::string &name)
     {
         const auto ptr = dentry_map_.find(name);
         cfs_assert_simple (ptr == dentry_map_.end());
@@ -234,8 +234,8 @@ namespace cfs
         // clear inode data
         {
             inode_construct_info_.block_attribute->clear(new_index, {
-                                                             .block_status = BLOCK_AVAILABLE_TO_MODIFY_0x00,
-                                                             .block_type = INDEX_NODE_BLOCK,
+                                                             .block_status = BlockStatus::Available,
+                                                             .block_type = BlockType::IndexNode,
                                                              .block_type_cow = 0,
                                                              .allocation_oom_scan_per_refresh_count = 0,
                                                              .index_node_referencing_number = 1,
@@ -245,7 +245,7 @@ namespace cfs
             std::memset(new_lock.data(), 0, new_lock.size());
             const auto now = utils::get_timespec();
             struct stat inode_stat{};
-            if constexpr (std::is_same_v<InodeType, dentry_t>)
+            if constexpr (std::is_same_v<InodeType, Directory>)
             {
                 inode_stat = {
                     .st_dev = 0,
@@ -263,7 +263,7 @@ namespace cfs
                     .st_ctim = now,
                 };
             }
-            else if constexpr (std::is_same_v<InodeType, file_t>) {
+            else if constexpr (std::is_same_v<InodeType, RegularFile>) {
                 inode_stat = {
                     .st_dev = 0,
                     .st_ino = new_index,
@@ -280,7 +280,7 @@ namespace cfs
                     .st_ctim = now,
                 };
             }
-            else if constexpr (std::is_same_v<InodeType, inode_t>) {
+            else if constexpr (std::is_same_v<InodeType, Inode>) {
                 inode_stat = {
                     .st_dev = 0,
                     .st_ino = new_index,

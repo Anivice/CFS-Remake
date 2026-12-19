@@ -4,16 +4,17 @@
 #include <memory>
 #include <sstream>
 #include "colors.h"
-#include "generalCFSbaseError.h"
+#include "error.h"
 #include "utils.h"
+#include "format.h"
 #include "args.h"
 #include "routes.h"
 #include "version.h"
-#include "CowFileSystem.h"
+#include "filesystem.h"
 
 namespace utils = cfs::utils;
 
-utils::PreDefinedArgumentType::PreDefinedArgument mkfsMainArgument = {
+utils::OptionSpecList mkfsMainArgument = {
     { .short_name = 'h', .long_name = "help",       .argument_required = false, .description = "Show help" },
     { .short_name = 'v', .long_name = "version",    .argument_required = false, .description = "Show version" },
     { .short_name = 'p', .long_name = "path",       .argument_required = true,  .description = "Path to CFS archive file" },
@@ -25,7 +26,7 @@ int mkfs_main(int argc, char** argv)
 {
     try
     {
-        const utils::PreDefinedArgumentType PreDefinedArguments(mkfsMainArgument);
+        const utils::OptionSpecs PreDefinedArguments(mkfsMainArgument);
         utils::ArgumentParser ArgumentParser(argc, argv, PreDefinedArguments);
         const auto parsed = ArgumentParser.parse();
         if (parsed.contains("help")) {

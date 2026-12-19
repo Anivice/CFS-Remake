@@ -1,0 +1,37 @@
+#include "block_attribute_table.h"
+#include "volume.h"
+#include "journal.h"
+
+namespace cfs
+{
+
+cfs::BlockAttributeTable::BlockAttributeTable(Volume *parent_fs_governor,
+    Journal *journal): parent_fs_governor_(parent_fs_governor), journal_(journal)
+{
+    *(uint64_t*)&location_lock_.blocks_ = parent_fs_governor->static_info_.data_table_end - parent_fs_governor->static_info_.data_table_start;
+    location_lock_.init();
+}
+
+cfs::BlockAttributeTable::LockedEntry::LockedEntry(
+    BlockAttributeTable *parent,
+    const uint64_t index)
+:
+    parent_(parent), index_(index)
+{
+    parent->location_lock_.lock(index);
+    const auto offset = index * sizeof(BlockAttribute);
+    const auto in_page_offset = offset % parent->parent_fs_governor_->static_info_.block_size;
+    const auto page = offset / parent->parent_fs_governor_->static_info_.block_size +
+                      parent->parent_fs_governor_->static_info_.data_block_attribute_table_start;
+    cfs_assert_simple(parent->parent_fs_governor_->static_info_.data_block_attribute_table_start <= page
+        && page < parent->parent_fs_governor_->static_info_.data_block_attribute_table_end);
+    const auto pg_data = parent->parent_fs_governor_->lock(page);
+    data_ = (BlockAttribute*)(void*)(pg_data.data() + in_page_offset);
+    before_ = *data_;
+}
+
+cfs::BlockAttributeTable::LockedEntry::~LockedEntry()
+{
+    parent_->location_lock_.unlock(index_);
+}
+}

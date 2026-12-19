@@ -1,0 +1,267 @@
+#include "test_framework.h"
+#include "test_fixtures.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "filesystem.h"
+#include "utils.h"
+
+using namespace cfs;
+
+namespace
+{
+    std::string read_file(FileSystem & fs, const std::string & path)
+    {
+        cfs::stat metadata{};
+        if (fs.do_getattr(path, &metadata) != 0) return {};
+        std::vector<char> buffer(static_cast<std::size_t>(metadata.st_size));
+        if (buffer.empty()) return {};
+        const int bytes = fs.do_read(path, buffer.data(), buffer.size(), 0);
+        if (bytes < 0) return {};
+        return std::string(buffer.data(), static_cast<std::size_t>(bytes));
+    }
+
+    bool contains(const std::vector<std::string> & values, const std::string & value)
+    {
+        return std::find(values.begin(), values.end(), value) != values.end();
+    }
+}
+
+CFS_TEST(filesystem_create_read_write_and_layout)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+
+    std::vector<std::string> entries;
+    CFS_CHECK_EQ(fs.do_readdir("/", entries), 0);
+    CFS_CHECK(entries.empty());
+
+    CFS_CHECK_EQ(fs.do_mkdir("/dir", 0755), 0);
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/dir", &metadata), 0);
+    CFS_CHECK(S_ISDIR(metadata.st_mode));
+
+    CFS_CHECK_EQ(fs.do_readdir("/", entries), 0);
+    CFS_CHECK(contains(entries, "dir"));
+
+    CFS_CHECK_EQ(fs.do_create("/dir/file", 0640), 0);
+    CFS_CHECK_EQ(fs.do_create("/dir/file", 0640), -EEXIST);
+    CFS_CHECK_EQ(fs.do_getattr("/dir/file", &metadata), 0);
+    CFS_CHECK(S_ISREG(metadata.st_mode));
+    CFS_CHECK_EQ(metadata.st_size, off_t(0));
+    CFS_CHECK_EQ(metadata.st_mode & 0777, mode_t(0640));
+
+    CFS_CHECK_EQ(fs.do_write("/dir/file", "hello", 5, 0), 5);
+    CFS_CHECK_EQ(fs.do_getattr("/dir/file", &metadata), 0);
+    CFS_CHECK_EQ(metadata.st_size, off_t(5));
+    char buffer[32]{};
+    CFS_CHECK_EQ(fs.do_read("/dir/file", buffer, 5, 0), 5);
+    CFS_CHECK_EQ(std::string(buffer, 5), std::string("hello"));
+    CFS_CHECK_EQ(fs.do_read("/dir/file", buffer, 10, 5), 0);
+    CFS_CHECK_EQ(fs.do_getattr("/missing", &metadata), -ENOENT);
+    CFS_CHECK_EQ(fs.do_getattr("/dir/./file", &metadata), 0);
+    CFS_CHECK_EQ(fs.do_getattr("/dir/../dir/file", &metadata), 0);
+}
+
+CFS_TEST(filesystem_write_and_truncate)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+    CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+
+    std::string payload(3000, '\0');
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i % 251 + 1);
+    CFS_CHECK_EQ(fs.do_write("/file", payload.data(), payload.size(), 0), int(payload.size()));
+    CFS_CHECK_EQ(read_file(fs, "/file"), payload);
+
+    CFS_CHECK_EQ(fs.do_truncate("/file", 100), 0);
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/file", &metadata), 0);
+    CFS_CHECK_EQ(metadata.st_size, off_t(100));
+    CFS_CHECK_EQ(read_file(fs, "/file"), payload.substr(0, 100));
+
+    CFS_CHECK_EQ(fs.do_truncate("/file", 0), 0);
+    CFS_CHECK_EQ(fs.do_getattr("/file", &metadata), 0);
+    CFS_CHECK_EQ(metadata.st_size, off_t(0));
+    CFS_CHECK_EQ(fs.do_truncate("/file", 512), 0);
+    const std::string zeroes = read_file(fs, "/file");
+    CFS_CHECK_EQ(zeroes.size(), std::size_t(512));
+    CFS_CHECK(std::all_of(zeroes.begin(), zeroes.end(), [](const char c) { return c == 0; }));
+    char probe = 'X';
+    CFS_CHECK_EQ(fs.do_read("/file", &probe, 1, 512), 0);
+    CFS_CHECK_EQ(fs.do_write("/file", &probe, 0, 512), 0);
+    CFS_CHECK_EQ(fs.do_getattr("/file", &metadata), 0);
+    CFS_CHECK_EQ(metadata.st_size, off_t(512));
+}
+
+CFS_TEST(filesystem_rename_and_unlink)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+    CFS_CHECK_EQ(fs.do_mkdir("/a", 0755), 0);
+    CFS_CHECK_EQ(fs.do_mkdir("/b", 0755), 0);
+    CFS_CHECK_EQ(fs.do_create("/a/file", 0644), 0);
+    CFS_CHECK_EQ(fs.do_write("/a/file", "payload", 7, 0), 7);
+    CFS_CHECK_EQ(fs.do_create("/b/existing", 0644), 0);
+
+    CFS_CHECK_EQ(fs.do_rename("/a/file", "/b/moved", 0), 0);
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/a/file", &metadata), -ENOENT);
+    CFS_CHECK_EQ(fs.do_getattr("/b/moved", &metadata), 0);
+    CFS_CHECK_EQ(read_file(fs, "/b/moved"), std::string("payload"));
+    CFS_CHECK_EQ(fs.do_rename("/b/moved", "/b/existing", 0), -EEXIST);
+
+    CFS_CHECK_EQ(fs.do_unlink("/b/moved"), 0);
+    CFS_CHECK_EQ(fs.do_getattr("/b/moved", &metadata), -ENOENT);
+    CFS_CHECK_EQ(fs.do_unlink("/b/moved"), -ENOENT);
+}
+
+CFS_TEST(filesystem_rmdir_requires_an_empty_directory)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+    CFS_CHECK_EQ(fs.do_mkdir("/dir", 0755), 0);
+    CFS_CHECK_EQ(fs.do_create("/dir/file", 0644), 0);
+    CFS_CHECK_EQ(fs.do_rmdir("/dir"), -ENOTEMPTY);
+    CFS_CHECK_EQ(fs.do_unlink("/dir/file"), 0);
+    CFS_CHECK_EQ(fs.do_rmdir("/dir"), 0);
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/dir", &metadata), -ENOENT);
+    std::vector<std::string> entries;
+    CFS_CHECK_EQ(fs.do_readdir("/", entries), 0);
+    CFS_CHECK(!contains(entries, "dir"));
+}
+
+CFS_TEST(filesystem_chmod_chown_and_times)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+    CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+
+    CFS_CHECK_EQ(fs.do_chmod("/file", S_IFREG | 0600), 0);
+    CFS_CHECK_EQ(fs.do_chown("/file", 1234, 5678), 0);
+    timespec times[2]{};
+    times[0] = { .tv_sec = 111111, .tv_nsec = 11 };
+    times[1] = { .tv_sec = 222222, .tv_nsec = 22 };
+    CFS_CHECK_EQ(fs.do_utimens("/file", times), 0);
+
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/file", &metadata), 0);
+    CFS_CHECK(S_ISREG(metadata.st_mode));
+    CFS_CHECK_EQ(metadata.st_mode & 0777, mode_t(0600));
+    CFS_CHECK_EQ(metadata.st_uid, uid_t(1234));
+    CFS_CHECK_EQ(metadata.st_gid, gid_t(5678));
+    CFS_CHECK_EQ(metadata.st_atim.tv_sec, time_t(111111));
+    CFS_CHECK_EQ(metadata.st_atim.tv_nsec, long(11));
+    CFS_CHECK_EQ(metadata.st_mtim.tv_sec, time_t(222222));
+    CFS_CHECK_EQ(metadata.st_mtim.tv_nsec, long(22));
+    CFS_CHECK(metadata.st_ctim.tv_sec > 0);
+}
+
+CFS_TEST(filesystem_fallocate_symlink_and_statfs)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+
+    CFS_CHECK_EQ(fs.do_access("/missing", F_OK), -ENOENT);
+    CFS_CHECK_EQ(fs.do_fallocate("/sparse", 0644, 0, 4096), 0);
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/sparse", &metadata), 0);
+    CFS_CHECK(S_ISREG(metadata.st_mode));
+    CFS_CHECK_EQ(metadata.st_size, off_t(4096));
+    CFS_CHECK_EQ(fs.do_access("/sparse", F_OK), 0);
+    CFS_CHECK_EQ(fs.do_open("/sparse"), 0);
+    CFS_CHECK_EQ(fs.do_open("/missing"), -ENOENT);
+
+    CFS_CHECK_EQ(fs.do_symlink("some/target", "/link"), 0);
+    CFS_CHECK_EQ(fs.do_getattr("/link", &metadata), 0);
+    CFS_CHECK(S_ISLNK(metadata.st_mode));
+    char target[64]{};
+    CFS_CHECK_EQ(fs.do_readlink("/link", target, sizeof(target)), 0);
+    CFS_CHECK_EQ(std::string(target), std::string("some/target"));
+    CFS_CHECK_EQ(fs.do_readlink("/sparse", target, sizeof(target)), -EIO);
+
+    const struct statvfs status = fs.do_fstat();
+    CFS_CHECK_EQ(status.f_bsize, uint64_t(512));
+    CFS_CHECK(status.f_blocks > 0);
+    CFS_CHECK(status.f_bfree <= status.f_blocks);
+    CFS_CHECK_EQ(fs.do_flush(), 0);
+    std::vector<std::string> entries;
+    CFS_CHECK_EQ(fs.do_readdir("/sparse", entries), -ENOTDIR);
+}
+
+CFS_TEST(filesystem_snapshot_creation_and_cleanup_errors)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+    CFS_CHECK_EQ(fs.do_rollback("missing"), -ENOENT);
+    CFS_CHECK_EQ(fs.do_cleanup("missing"), -ENOENT);
+    CFS_CHECK_EQ(fs.do_snapshot("s1"), 0);
+    CFS_CHECK_EQ(fs.do_snapshot("s1"), -EEXIST);
+    std::vector<std::string> entries;
+    CFS_CHECK_EQ(fs.do_readdir("/", entries), 0);
+    CFS_CHECK(contains(entries, "s1"));
+}
+
+CFS_TEST(filesystem_snapshot_preserves_content_and_rolls_back)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+    CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+    CFS_CHECK_EQ(fs.do_write("/file", "version one", 11, 0), 11);
+    CFS_CHECK_EQ(fs.do_snapshot("snap"), 0);
+    CFS_CHECK_EQ(read_file(fs, "/file"), std::string("version one"));
+
+    CFS_CHECK_EQ(fs.do_write("/file", "version two", 11, 0), 11);
+    CFS_CHECK_EQ(fs.do_create("/after", 0644), 0);
+    CFS_CHECK_EQ(read_file(fs, "/file"), std::string("version two"));
+
+    CFS_CHECK_EQ(fs.do_rollback("snap"), 0);
+    CFS_CHECK_EQ(read_file(fs, "/file"), std::string("version one"));
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/after", &metadata), -ENOENT);
+    CFS_CHECK_EQ(fs.do_write("/file", "new content", 11, 0), 11);
+    CFS_CHECK_EQ(read_file(fs, "/file"), std::string("new content"));
+}
+
+CFS_TEST(filesystem_snapshot_cleanup)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    FileSystem fs(disk.path());
+    CFS_CHECK_EQ(fs.do_create("/file", 0644), 0);
+    CFS_CHECK_EQ(fs.do_write("/file", "data", 4, 0), 4);
+    CFS_CHECK_EQ(fs.do_snapshot("snap"), 0);
+    CFS_CHECK_EQ(fs.do_cleanup("snap"), 0);
+    cfs::stat metadata{};
+    CFS_CHECK_EQ(fs.do_getattr("/snap", &metadata), -ENOENT);
+    CFS_CHECK_EQ(read_file(fs, "/file"), std::string("data"));
+}
+
+
+CFS_TEST(filesystem_state_survives_reopen)
+{
+    cfs::test::TempVolume disk(8 * 1024 * 1024);
+    {
+        FileSystem fs(disk.path());
+        CFS_CHECK_EQ(fs.do_mkdir("/dir", 0755), 0);
+        CFS_CHECK_EQ(fs.do_create("/dir/file", 0644), 0);
+        CFS_CHECK_EQ(fs.do_write("/dir/file", "persisted", 9, 0), 9);
+        CFS_CHECK_EQ(fs.do_flush(), 0);
+    }
+    {
+        FileSystem fs(disk.path());
+        cfs::stat metadata{};
+        CFS_CHECK_EQ(fs.do_getattr("/dir/file", &metadata), 0);
+        CFS_CHECK_EQ(metadata.st_size, off_t(9));
+        CFS_CHECK_EQ(read_file(fs, "/dir/file"), std::string("persisted"));
+        std::vector<std::string> entries;
+        CFS_CHECK_EQ(fs.do_readdir("/dir", entries), 0);
+        CFS_CHECK(contains(entries, "file"));
+    }
+}
+
+CFS_TEST_MAIN()

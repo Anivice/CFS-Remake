@@ -3,20 +3,20 @@
 
 #include "utils.h"
 
-std::string cfs::utils::PreDefinedArgumentType::print_help() const
+std::string cfs::utils::OptionSpecs::print_help() const
 {
-    struct arg_show_t {
+    struct ArgumentHelpRow {
         std::string name;
         std::string description;
     };
-    std::vector < arg_show_t > list;
+    std::vector < ArgumentHelpRow > list;
 
     for (const auto & [ short_name,
         long_name,
         argument_required,
         description ] : arguments_)
     {
-        arg_show_t show;
+        ArgumentHelpRow show;
         std::ostringstream oss;
         if (short_name > 0) {
             oss << "-" << short_name << (long_name.empty() ? "" : ",");
@@ -36,7 +36,7 @@ std::string cfs::utils::PreDefinedArgumentType::print_help() const
     }
 
     uint64_t max_name_len = 0;
-    std::ranges::for_each(list, [&max_name_len](const arg_show_t & show)
+    std::ranges::for_each(list, [&max_name_len](const ArgumentHelpRow & show)
     {
         if (max_name_len < show.name.length()) {
             max_name_len = show.name.length();
@@ -44,7 +44,7 @@ std::string cfs::utils::PreDefinedArgumentType::print_help() const
     });
 
     std::ostringstream os;
-    std::ranges::for_each(list, [&](arg_show_t show)
+    std::ranges::for_each(list, [&](ArgumentHelpRow show)
     {
         const std::string padding(max_name_len + 1 - show.name.length(), ' ');
         const std::string new_line(4 + max_name_len + 1 + 2, ' ');
@@ -54,21 +54,21 @@ std::string cfs::utils::PreDefinedArgumentType::print_help() const
     return os.str();
 }
 
-bool cfs::utils::ParsedArgumentType::contains(const signed char c) const noexcept
+bool cfs::utils::ParsedOptions::contains(const signed char c) const noexcept
 {
-    return std::ranges::any_of(arguments_, [&](const args_parsed_t & arg) ->bool {
+    return std::ranges::any_of(arguments_, [&](const ParsedOption & arg) ->bool {
         return arg.short_name == c;
     });
 }
 
-bool cfs::utils::ParsedArgumentType::contains(const std::string &str) const noexcept
+bool cfs::utils::ParsedOptions::contains(const std::string &str) const noexcept
 {
-    return std::ranges::any_of(arguments_, [&](const args_parsed_t & arg) ->bool {
+    return std::ranges::any_of(arguments_, [&](const ParsedOption & arg) ->bool {
         return arg.long_name == str;
     });
 }
 
-std::string cfs::utils::ParsedArgumentType::at(const char c) const
+std::string cfs::utils::ParsedOptions::at(const char c) const
 {
     for (const auto & arg : arguments_) {
         if (arg.short_name == c) {
@@ -79,7 +79,7 @@ std::string cfs::utils::ParsedArgumentType::at(const char c) const
     throw cfs::error::no_such_argument("Argument '", c, "' not found.");
 }
 
-std::string cfs::utils::ParsedArgumentType::at(const std::string &str) const
+std::string cfs::utils::ParsedOptions::at(const std::string &str) const
 {
     for (const auto & arg : arguments_) {
         if (arg.long_name == str) {
@@ -90,7 +90,7 @@ std::string cfs::utils::ParsedArgumentType::at(const std::string &str) const
     throw cfs::error::no_such_argument("Argument '", str, "' not found.");
 }
 
-cfs::utils::ArgumentParser::ArgumentParser(const int argc, char **argv, const PreDefinedArgumentType & PreDefinedArgs)
+cfs::utils::ArgumentParser::ArgumentParser(const int argc, char **argv, const OptionSpecs & PreDefinedArgs)
 {
     auto clean_arg = [](std::string str)->std::string
     {
@@ -100,7 +100,7 @@ cfs::utils::ArgumentParser::ArgumentParser(const int argc, char **argv, const Pr
         return str;
     };
 
-    auto fill_missing = [&](args_parsed_t & arg)->bool // return if arg required
+    auto fill_missing = [&](ParsedOption & arg)->bool // return if arg required
     {
         for (const auto & pd_arg : PreDefinedArgs)
         {
@@ -122,7 +122,7 @@ cfs::utils::ArgumentParser::ArgumentParser(const int argc, char **argv, const Pr
 
     for (int i = 1; i < argc; i++)
     {
-        args_parsed_t arg_parsed { };
+        ParsedOption arg_parsed { };
         const std::string arg = clean_arg(argv[i]);
         if (arg.size() == 1) {
             arg_parsed.short_name = arg[0];

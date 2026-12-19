@@ -8,7 +8,7 @@
 #include <algorithm>
 #include "utils.h"
 #include "colors.h"
-#include "generalCFSbaseError.h"
+#include "error.h"
 #include "execute.h"
 #include <csignal>
 
@@ -216,7 +216,7 @@ static std::string backtrace()
     }
 }
 
-cfs::error::generalCFSbaseError::generalCFSbaseError(const std::string& msg, const bool include_backtrace_msg)
+cfs::error::Error::Error(const std::string& msg, const bool include_backtrace_msg)
 {
 #ifndef __DEBUG__
     message = msg;

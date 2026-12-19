@@ -1,0 +1,785 @@
+#include "filesystem.h"
+
+#include "block_allocator.h"
+#include "block_attribute_table.h"
+#include "block_bitmap.h"
+#include "cfs_format.h"
+#include "error.h"
+#include "inode.h"
+#include "journal.h"
+#include "path.h"
+#include "utils.h"
+#include "volume.h"
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <ranges>
+#include <vector>
+#include <fcntl.h>
+#include <unistd.h>
+
+make_simple_error_class(no_such_file_or_directory)
+using namespace cfs::error;
+
+namespace cfs
+{
+    Directory FileSystem::make_root_inode() {
+        return make_child_inode<Directory>(cfs_basic_filesystem_.header.get_info<RootInodePointerField>(), nullptr);
+    }
+
+    FileSystem::deferenced_pairs_t FileSystem::deference_inode_from_path(vpath_t path)
+    {
+        if (!path.empty())
+        {
+            const auto target_name = path.back();
+            path.pop_back();
+
+            std::vector < std::shared_ptr < Directory > > dentries;
+            dentries.push_back(
+                std::make_shared<Directory>(cfs_basic_filesystem_.header.get_info<RootInodePointerField>(),
+                &cfs_basic_filesystem_, &block_manager_, &journaling_, &block_attribute_, nullptr));
+
+            auto deference = [&](const std::string & name)
+            {
+                Directory & parent = *dentries.back();
+                const auto list = parent.ls();
+                const auto ptr = list.find(name);
+                if (ptr == list.end()) {
+                    throw no_such_file_or_directory();
+                }
+
+                const uint64_t index = ptr->second;
+                std::pair < uint64_t, const void * > ret;
+                ret.first = index;
+                ret.second = &parent;
+
+                return ret;
+            };
+
+            for (const auto & entry : path)
+            {
+                const auto [index, parent] = deference(entry);
+                dentries.emplace_back(std::make_shared<Directory>(
+                    index, // inode index
+                    &cfs_basic_filesystem_, &block_manager_, &journaling_, &block_attribute_,
+                    (Directory*)parent));
+            }
+
+            const auto [index, parent] = deference(target_name);
+
+            // now we made a list of reference table
+            // get that last one
+            return {
+                .child = std::make_shared<Inode>(index,
+                    &cfs_basic_filesystem_, &block_manager_, &journaling_, &block_attribute_,
+                    (Directory*)parent),
+                .parents = std::move(dentries)
+            };
+        }
+
+        /// return root
+        return {
+            .child = std::make_shared<Directory>(
+                cfs_basic_filesystem_.header.get_info<RootInodePointerField>(),
+                &cfs_basic_filesystem_,
+                &block_manager_,
+                &journaling_,
+                &block_attribute_,
+                nullptr),
+            .parents = { nullptr }
+        };
+    }
+
+    //           _____                    _____                    _____                    _____
+    //          /\    \                  /\    \                  /\    \                  /\    \
+    //         /::\    \                /::\____\                /::\    \                /::\    \
+    //        /::::\    \              /:::/    /               /::::\    \              /::::\    \
+    //       /::::::\    \            /:::/    /               /::::::\    \            /::::::\    \
+    //      /:::/\:::\    \          /:::/    /               /:::/\:::\    \          /:::/\:::\    \
+    //     /:::/__\:::\    \        /:::/    /               /:::/__\:::\    \        /:::/__\:::\    \
+    //    /::::\   \:::\    \      /:::/    /                \:::\   \:::\    \      /::::\   \:::\    \
+    //   /::::::\   \:::\    \    /:::/    /      _____    ___\:::\   \:::\    \    /::::::\   \:::\    \
+    //  /:::/\:::\   \:::\    \  /:::/____/      /\    \  /\   \:::\   \:::\    \  /:::/\:::\   \:::\    \
+    // /:::/  \:::\   \:::\____\|:::|    /      /::\____\/::\   \:::\   \:::\____\/:::/__\:::\   \:::\____\
+    // \::/    \:::\   \::/    /|:::|____\     /:::/    /\:::\   \:::\   \::/    /\:::\   \:::\   \::/    /
+    //  \/____/ \:::\   \/____/  \:::\    \   /:::/    /  \:::\   \:::\   \/____/  \:::\   \:::\   \/____/
+    //           \:::\    \       \:::\    \ /:::/    /    \:::\   \:::\    \       \:::\   \:::\    \
+    //            \:::\____\       \:::\    /:::/    /      \:::\   \:::\____\       \:::\   \:::\____\
+    //             \::/    /        \:::\__/:::/    /        \:::\  /:::/    /        \:::\   \::/    /
+    //              \/____/          \::::::::/    /          \:::\/:::/    /          \:::\   \/____/
+    //                                \::::::/    /            \::::::/    /            \:::\    \
+    //                                 \::::/    /              \::::/    /              \:::\____\
+    //                                  \::/____/                \::/    /                \::/    /
+    //                                   ~~                       \/____/                  \/____/
+    //
+
+#define GENERAL_TRY() try {
+#define GENERAL_CATCH(XX)                       \
+    } catch (no_such_file_or_directory &) {     \
+        return -ENOENT;                         \
+    } catch (no_more_free_spaces &) {           \
+        return -ENOSPC;                         \
+    } XX catch (std::exception &e) {            \
+        elog(e.what(), "\n");                   \
+        return -EIO;                            \
+    }
+
+    int FileSystem::do_getattr(const std::string & path, struct stat *stbuf) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+            *stbuf = child->get_stat();
+            return 0;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_readdir(const std::string &path, std::vector<std::string> &entries) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            auto [child, parents]
+                = deference_inode_from_path(vpath);
+            const auto child_stat = child->get_stat();
+            child.reset(); // release child, its parents are under capture (so is root) so it cannot be tempered
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR) {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                const auto list = dentry.ls() | std::views::keys;
+                entries.reserve(list.size());
+                std::ranges::for_each(list, [&](const std::string & p){ entries.push_back(p); });
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_mkdir(const std::string & path, const mode_t mode) noexcept
+    {
+        GENERAL_TRY() {
+            auto vpath = path::split(path);
+            if (vpath.empty()) {
+                return -EINVAL; // WTF, mkdir without a fucking name?
+            }
+
+            const auto target = vpath.back();
+            vpath.pop_back();
+
+            auto [child, parents]
+                = deference_inode_from_path(vpath);
+
+            if (check_entry(parents, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+
+            const auto child_stat = child->get_stat();
+            child.reset();
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR) {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                dentry.set_mtime(utils::get_timespec());
+                dentry.set_atime(utils::get_timespec());
+                dentry.set_ctime(utils::get_timespec());
+
+                // see if target exists
+                if (const auto list = dentry.ls(); list.find(target) != list.end()) {
+                    return -EEXIST;
+                }
+
+                auto new_dentry = dentry.make_inode<Directory>(target);
+                new_dentry.chmod(mode | S_IFDIR);
+                new_dentry.set_mtime(utils::get_timespec());
+                new_dentry.set_atime(utils::get_timespec());
+                new_dentry.set_ctime(utils::get_timespec());
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_chown(const std::string &path, const uid_t uid, const gid_t gid) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+
+            if (check_entry(parent, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+
+            child->chown(uid, gid);
+            child->set_ctime(utils::get_timespec());
+            return 0;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_chmod(const std::string &path, mode_t mode) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+
+            if (check_entry(parent, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+
+            child->chmod(mode);
+            child->set_ctime(utils::get_timespec());
+            return 0;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_create(const std::string &path, const mode_t mode) noexcept
+    {
+        GENERAL_TRY() {
+            auto vpath = path::split(path);
+            if (vpath.empty()) {
+                return -EINVAL;
+            }
+
+            const auto target = vpath.back();
+            vpath.pop_back();
+
+            auto [child, parents]
+                = deference_inode_from_path(vpath);
+
+            if (check_entry(parents, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+
+            const auto child_stat = child->get_stat();
+            child.reset();
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR) {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                if (const auto list = dentry.ls(); list.find(target) != list.end()) {
+                    return -EEXIST;
+                }
+                auto inode = dentry.make_inode<Inode>(target);
+                dentry.set_mtime(utils::get_timespec());
+                dentry.set_atime(utils::get_timespec());
+                dentry.set_ctime(utils::get_timespec());
+
+                inode.chmod(mode | S_IFREG);
+                inode.set_mtime(utils::get_timespec());
+                inode.set_atime(utils::get_timespec());
+                inode.set_ctime(utils::get_timespec());
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_flush() noexcept
+    {
+        GENERAL_TRY() {
+            cfs_basic_filesystem_.sync();
+            return 0;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_access(const std::string &path, int mode) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+            if (mode == F_OK)
+            {
+                return 0;
+            }
+
+            // permission check:
+            mode <<= 6;
+            mode &= 0x01C0;
+            auto st_mode = child->get_stat().st_mode;
+            if (check_entry(parent, child)) { // not normal block
+                st_mode &= 0500; // strip write permission
+            }
+            return -!(mode & st_mode);
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_open(const std::string &path) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+            return 0;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_read(const std::string &path, char *buffer, const size_t size, const off_t offset) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+            return static_cast<int>(child->read(buffer, size, offset));
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_write(const std::string &path, const char * buffer, const size_t size, const off_t offset) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+            if (check_entry(parent, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+            if (const auto timestamp = child->get_stat().st_mtim.tv_sec;
+                (utils::get_timespec().tv_sec - timestamp) > 30)
+            {
+                child->set_mtime(utils::get_timespec());
+                child->set_atime(utils::get_timespec());
+                child->set_ctime(utils::get_timespec());
+            }
+            return static_cast<int>(child->write(buffer, size, offset));
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_utimens(const std::string &path, const timespec tv[2]) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+            if (check_entry(parent, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+            child->set_atime(tv[0]);
+            child->set_ctime(utils::get_timespec());
+            child->set_mtime(tv[1]);
+            return 0;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_unlink(const std::string &path) noexcept
+    {
+        GENERAL_TRY() {
+            auto vpath = path::split(path);
+            if (vpath.empty()) {
+                return -EINVAL;
+            }
+
+            const auto target = vpath.back();
+            vpath.pop_back();
+
+            auto [child, parents]
+                = deference_inode_from_path(vpath);
+            if (check_entry(parents, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+            const auto child_stat = child->get_stat();
+            child.reset();
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
+            {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                const auto entries = dentry.ls();
+                if (entries.find(target) == entries.end()) return -ENOENT;
+                dentry.unlink(target);
+                dentry.set_mtime(utils::get_timespec());
+                dentry.set_atime(utils::get_timespec());
+                dentry.set_ctime(utils::get_timespec());
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_rmdir(const std::string &path) noexcept
+    {
+        GENERAL_TRY() {
+            auto vpath = path::split(path);
+            if (vpath.empty()) {
+                return -EINVAL;
+            }
+
+            const auto target = vpath.back();
+            vpath.pop_back();
+
+            auto [child, parents]
+                = deference_inode_from_path(vpath);
+            if (check_entry(parents, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+            const auto child_stat = child->get_stat();
+            child.reset();
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
+            {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                const auto list = dentry.ls();
+                const auto ptr = list.find(target);
+                if (ptr == list.end()) {
+                    return -ENOENT;
+                }
+
+                // check if dir is empty
+                {
+                    const auto index = ptr->second;
+                    auto tg_inode = make_child_inode<Directory>(index, &dentry);
+                    if ((tg_inode.get_stat().st_mode & S_IFMT) != S_IFDIR) {
+                        return -ENOTDIR;
+                    }
+
+                    if (!tg_inode.ls().empty()) {
+                        return -ENOTEMPTY;
+                    }
+                }
+
+                // remove when empty
+                dentry.unlink(target);
+                dentry.set_mtime(utils::get_timespec());
+                dentry.set_atime(utils::get_timespec());
+                dentry.set_ctime(utils::get_timespec());
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_truncate(const std::string &path, const off_t size) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parent]
+                = deference_inode_from_path(vpath);
+            if (check_entry(parent, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+            child->set_mtime(utils::get_timespec());
+            child->set_atime(utils::get_timespec());
+            child->set_ctime(utils::get_timespec());
+            child->resize(size);
+            return 0;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_symlink(const std::string & path, const std::string & target) noexcept
+    {
+        GENERAL_TRY() {
+            auto target_vpath = path::split(target);
+            if (target_vpath.empty()) {
+                return -EINVAL;
+            }
+
+            const auto target_ = target_vpath.back();
+            target_vpath.pop_back();
+
+            auto [target_parent, target_parent_parents]
+                = deference_inode_from_path(target_vpath);
+
+            if (check_entry(target_parent_parents, target_parent)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+
+            const auto target_parent_stat = target_parent->get_stat();;
+            target_parent.reset();
+
+            if ((target_parent_stat.st_mode & S_IFMT) == S_IFDIR)
+            {
+                auto dentry = make_child_inode<Directory>(target_parent_stat.st_ino, target_parent_parents.back().get()); // parent
+                dentry.set_mtime(utils::get_timespec());
+                dentry.set_atime(utils::get_timespec());
+                dentry.set_ctime(utils::get_timespec());
+
+                auto inode = dentry.make_inode<Inode>(target_);
+                inode.chmod(S_IFLNK | 0755);
+                inode.write(path.c_str(), path.size(), 0);
+                inode.set_mtime(utils::get_timespec());
+                inode.set_atime(utils::get_timespec());
+                inode.set_ctime(utils::get_timespec());
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_snapshot(const std::string & name) noexcept
+    {
+        GENERAL_TRY() {
+            auto [child, parents] = deference_inode_from_path(path::split("/"));
+            const auto child_stat = child->get_stat();
+            child.reset();
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
+            {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                if (const auto list = dentry.ls(); list.find(name) != list.end()) {
+                    return -EEXIST;
+                }
+
+                dentry.snapshot(name);
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_rollback(const std::string & name) noexcept
+    {
+        GENERAL_TRY() {
+            auto [child, parents] = deference_inode_from_path(path::split("/"));
+            const auto child_stat = child->get_stat();
+            child.reset();
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
+            {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                if (const auto list = dentry.ls(); list.find(name) == list.end()) {
+                    return -ENOENT;
+                }
+                dentry.revert(name);
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_cleanup(const std::string &name) noexcept
+    {
+        GENERAL_TRY() {
+            auto [child, parents] = deference_inode_from_path(path::split("/"));
+            const auto child_stat = child->get_stat();
+            child.reset();
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
+            {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                if (const auto list = dentry.ls(); list.find(name) == list.end()) {
+                    return -ENOENT;
+                }
+                dentry.delete_snapshot(name);
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_rename(const std::string &path, const std::string &new_path, int flags) noexcept
+    {
+        GENERAL_TRY() {
+            auto source_vpath = path::split(path);
+            auto target_vpath = path::split(new_path);
+
+            if (target_vpath.empty() || source_vpath.empty()) return -EINVAL;
+            if (source_vpath == target_vpath) return 0;
+
+            const auto source = source_vpath.back();
+            source_vpath.pop_back();
+            const auto target = target_vpath.back();
+            target_vpath.pop_back();
+
+            // Validate before mutating anything: a failed rename must leave both paths intact.
+            {
+                auto [source_parent, source_parent_parents] = deference_inode_from_path(source_vpath);
+                if (check_entry(source_parent_parents, source_parent)) return -EROFS;
+                const auto source_parent_stat = source_parent->get_stat();
+                source_parent.reset();
+                auto source_parent_inode = make_child_inode<Directory>(source_parent_stat.st_ino, source_parent_parents.back().get());
+                const auto entries = source_parent_inode.ls();
+                if (entries.find(source) == entries.end()) return -ENOENT;
+            }
+            {
+                auto [target_parent, target_parent_parents] = deference_inode_from_path(target_vpath);
+                if (check_entry(target_parent_parents, target_parent)) return -EROFS;
+                const auto target_parent_stat = target_parent->get_stat();
+                target_parent.reset();
+                auto target_parent_inode = make_child_inode<Directory>(target_parent_stat.st_ino, target_parent_parents.back().get());
+                const auto target_entries = target_parent_inode.ls();
+                if (flags == 0 && target_entries.find(target) != target_entries.end()) return -EEXIST;
+            }
+
+            uint64_t source_index = 0;
+            {
+                auto [source_parent, source_parent_parents] = deference_inode_from_path(source_vpath);
+                if (check_entry(source_parent_parents, source_parent)) return -EROFS;
+                const auto source_parent_stat = source_parent->get_stat();
+                source_parent.reset();
+                auto source_parent_inode = make_child_inode<Directory>(source_parent_stat.st_ino, source_parent_parents.back().get());
+                source_index = source_parent_inode.erase_entry(source);
+                source_parent_inode.set_mtime(utils::get_timespec());
+                source_parent_inode.set_atime(utils::get_timespec());
+                source_parent_inode.set_ctime(utils::get_timespec());
+            }
+
+            {
+                auto [target_parent, target_parent_parents] = deference_inode_from_path(target_vpath);
+                if (check_entry(target_parent_parents, target_parent)) return -EROFS;
+                const auto target_parent_stat = target_parent->get_stat();
+                target_parent.reset();
+                auto target_parent_inode = make_child_inode<Directory>(target_parent_stat.st_ino, target_parent_parents.back().get());
+                const auto target_entries = target_parent_inode.ls();
+                if (flags == 0) {
+                    // RENAME_NOREPLACE: never overwrite an existing target.
+                    if (target_entries.find(target) != target_entries.end()) return -EEXIST;
+                } else if (flags == 1) {
+                    // Default replace semantics; this is not an atomic exchange despite the old comment.
+                    if (target_entries.find(target) != target_entries.end()) {
+                        target_parent_inode.erase_entry(target);
+                    }
+                }
+
+                target_parent_inode.add_entry(target, source_index);
+                target_parent_inode.set_mtime(utils::get_timespec());
+                target_parent_inode.set_atime(utils::get_timespec());
+                target_parent_inode.set_ctime(utils::get_timespec());
+            }
+
+            return 0;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_fallocate(const std::string & path, const int mode, const off_t offset, const off_t length) noexcept
+    {
+        GENERAL_TRY() {
+            auto vpath = path::split(path);
+            if (vpath.empty()) {
+                return -EINVAL;
+            }
+
+            const auto target = vpath.back();
+            vpath.pop_back();
+
+            auto [child, parents]
+                = deference_inode_from_path(vpath);
+            if (check_entry(parents, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+            const auto child_stat = child->get_stat();
+            child.reset();
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
+            {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                const auto list = dentry.ls();
+                const auto ptr = list.find(target);
+                if (ptr == list.end()) {
+                    auto inode = dentry.make_inode<Inode>(target);
+                    inode.chmod(mode | S_IFREG);
+                    inode.resize(offset + length);
+
+                    inode.set_mtime(utils::get_timespec());
+                    inode.set_atime(utils::get_timespec());
+                    inode.set_ctime(utils::get_timespec());
+                } else {
+                    auto inode = make_child_inode<Inode>(ptr->second, &dentry); // target exists so we write
+                    inode.chmod(mode | S_IFREG);
+                    inode.resize(offset + length);
+
+                    inode.set_mtime(utils::get_timespec());
+                    inode.set_atime(utils::get_timespec());
+                    inode.set_ctime(utils::get_timespec());
+                }
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_readlink(const std::string &path, char * buffer, const size_t size) noexcept
+    {
+        GENERAL_TRY() {
+            const auto vpath = path::split(path);
+            const auto [child, parents]
+                = deference_inode_from_path(vpath);
+            if ((child->get_stat().st_mode & S_IFMT) == S_IFLNK) {
+                const auto len = child->read(buffer, size, 0);
+                buffer[std::min(len, size)] = '\0';
+                return 0;
+            }
+
+            return -EIO;
+        }
+        GENERAL_CATCH()
+    }
+
+    int FileSystem::do_mknod(const std::string &path, const mode_t mode, const dev_t device) noexcept
+    {
+        GENERAL_TRY() {
+            auto vpath = path::split(path);
+            if (vpath.empty()) {
+                return -EINVAL;
+            }
+
+            const auto target = vpath.back();
+            vpath.pop_back();
+
+            auto [child, parents]
+                = deference_inode_from_path(vpath);
+            if (check_entry(parents, child)) { // not normal block
+                return -EROFS; // Read-only filesystem (POSIX.1-2001).
+            }
+            const auto child_stat = child->get_stat();
+            child.reset(); // release child, its parents are under capture (so is root) so it cannot be tempered
+            if ((child_stat.st_mode & S_IFMT) == S_IFDIR)
+            {
+                auto dentry = make_child_inode<Directory>(child_stat.st_ino, parents.back().get());
+                dentry.set_mtime(utils::get_timespec());
+                dentry.set_atime(utils::get_timespec());
+                dentry.set_ctime(utils::get_timespec());
+
+                auto inode = dentry.make_inode<Inode>(target);
+                inode.chmod(mode);
+                inode.chdev(device);
+                inode.set_mtime(utils::get_timespec());
+                inode.set_atime(utils::get_timespec());
+                inode.set_ctime(utils::get_timespec());
+                return 0;
+            }
+
+            return -ENOTDIR;
+        }
+        GENERAL_CATCH()
+    }
+
+    struct statvfs FileSystem::do_fstat() noexcept
+    {
+        const auto used = cfs_basic_filesystem_.header.get_info<AllocatedNonCowBlocksField>();
+        struct statvfs status{};
+        status.f_bsize = cfs_basic_filesystem_.static_info_.block_size;
+        status.f_frsize = cfs_basic_filesystem_.static_info_.block_size;
+        status.f_blocks = cfs_basic_filesystem_.static_info_.data_table_end - cfs_basic_filesystem_.static_info_.data_table_start;
+        status.f_bfree = status.f_blocks - used;
+        status.f_bavail = status.f_blocks - used;
+        status.f_files = 0;
+        status.f_ffree = 0;
+        status.f_favail = 0;
+        status.f_fsid = 0;
+        status.f_flag = 0;
+        status.f_namemax = 255;
+        status.f_type = 0x65735546; // FUSE
+        dlog("Used blocks=", used, ", all blocks=", status.f_blocks, "\n");
+        return status;
+    }
+} // namespace cfs
