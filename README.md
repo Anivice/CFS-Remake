@@ -12,6 +12,7 @@ Dependencies only point downwards in the list below.
 | Layer | Files | Responsibility |
 | --- | --- | --- |
 | On-disk format | `src/include/cfs_format.h` | Superblock, block attributes, journal records, the inode layout view and shared enums. This is the only place that describes bytes on disk. |
+| Maintenance | `src/cfs/maintenance.cpp`, `src/include/maintenance.h` | Offline ownership verification/repair and the only supported snapshot-deletion path. |
 | Storage primitives | `src/cfs/bitmap.cpp`, `block_bitmap.cpp`, `block_attribute_table.cpp`, `journal.cpp`, `block_allocator.cpp` | Allocation bits, mirrored copies, block attributes, the transaction journal and block allocation. |
 | Volume | `src/cfs/volume.cpp`, `memory_volume.cpp`, `mmap_volume.cpp`, `format.cpp` | The storage boundary, per-block locks, dirty-block tracking, header runtime state, image creation and superblock diagnostics. |
 | Inode layer | `src/cfs/inode_data.cpp`, `inode.cpp` | Block-tree addressing and data I/O (`InodeData`), then CoW-aware metadata, files and directories (`Inode`, `Directory`). |
@@ -21,7 +22,23 @@ Dependencies only point downwards in the list below.
 
 Main type names: `Volume`, `VolumeStorage`, `MemoryVolume`, `MmapVolume`, `Journal`,
 `JournalTransaction`, `Bitmap`, `MirroredBlockBitmap`, `BlockAttributeTable`,
-`BlockAllocator`, `InodeData`, `Inode`, `Directory`, `FileSystem` and `Shell`.
+`BlockAllocator`, `InodeData`, `Inode`, `Directory`, `FileSystem`, `SnapshotMaintenance` and `Shell`.
+
+CoW is mandatory: there is no no-CoW mount flag or bypass. The 4-byte block
+attribute stores status, type, the old CoW type, an allocator age and a 22-bit
+block checksum; the former per-block reference-count field no longer exists.
+
+Each superblock record is self-contained, carries a generation and a CRC64
+checksum, and is stored in four copies at the beginning and four copies at the
+end of the volume. A mount accepts a copy only when at least five of the eight
+copies agree and validates its checksum. A torn 4/4 image is rejected rather than guessed at.
+
+Snapshot ownership is recorded by an exact reachability bitmap in each
+snapshot entry, not by per-block reference counts. Snapshot deletion is an
+offline maintenance operation only: normal `FileSystem`, the shell and the FUSE
+snapshot ioctl cannot delete snapshots. Maintenance computes the union of the
+active tree and all remaining snapshot bitmaps; a block is reclaimable only
+when the deleted snapshot was its sole owner.
 
 `Volume` is the storage boundary. It owns a `VolumeStorage` (size, writable
 bytes and a byte-range `sync`) and exposes the same CFS operations to the
@@ -69,8 +86,9 @@ bitmaps, block attributes, the journal, the allocator, formatting and volume
 locks; `cfs_volume_tests` covers memory and mmap Volume construction, dirty
 block tracking, retrying a failed block sync, and persisting a file system
 through a storage that only commits the ranges passed to `sync`; `cfs_inode_tests` covers inode data I/O, resize and multi-level trees;
-`cfs_filesystem_tests` exercises the public filesystem API including snapshots;
-`cfs_command_tests` validates command-template parsing. Every test creates its
+`cfs_filesystem_tests` exercises the public filesystem API; `cfs_snapshot_tests`
+runs multiple snapshots, rollback, offline deletion and repair on an 8 MiB
+contiguous memory volume; `cfs_command_tests` validates command-template parsing. Every test creates its
 own temporary volume image so tests can run in any order or in parallel.
 A single suite can be filtered by substring, e.g.
 `./build-tests/src/tests/cfs_core_tests journal`.
@@ -80,6 +98,12 @@ A single suite can be filtered by substring, e.g.
 - `mkfs.cfs -p <image> [-b <block-size>] [-L <label>]` — format an image file.
 - `mount.cfs -p <image> -e <mountpoint>` — mount (needs `BUILD_WITH_FUSE=ON`).
 - `cfs -p <image> -c "<command>"` — run one utility command (needs `BUILD_WITH_COMMAND=ON`).
-- `fsck.cfs` — placeholder for the checker.
+- `fsck.cfs -p <image>` — read-only ownership/accounting check.
+- `fsck.cfs -p <image> --repair` — rebuild ownership-derived statuses and release unreferenced blocks.
+- `fsck.cfs -p <image> --delete-snapshot <name>` — offline snapshot deletion.
+
+Snapshot deletion is intentionally unavailable while a filesystem is mounted.
+The journal is currently still an action log; a write-ahead crash-recovery
+implementation remains future work.
 
 CFS is licensed under GPLv3.

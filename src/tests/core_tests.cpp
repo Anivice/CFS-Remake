@@ -318,6 +318,10 @@ CFS_TEST(attributes_fresh_root_and_fields)
     CFS_CHECK_EQ(attr.allocation_oom_scan_per_refresh_count, uint32_t(9));
     CFS_CHECK_EQ(attr.block_checksum, uint32_t(17));
 
+    stack.attributes.set<BlockChecksumField>(5, 0x2AAAAAu);
+    CFS_CHECK_EQ(stack.attributes.get<BlockChecksumField>(5), uint32_t(0x2AAAAAu));
+    CFS_CHECK_EQ(stack.attributes.get(5).block_checksum, uint32_t(0x2AAAAAu));
+
     stack.attributes.move<BlockTypeField, BlockTypeCowField>(5);
     CFS_CHECK_EQ(stack.attributes.get<BlockTypeCowField>(5), uint32_t(BlockType::PointerBlock));
 }
